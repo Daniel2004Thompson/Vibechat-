@@ -54,13 +54,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.data.remote.SupabaseClientManager
+import com.example.ui.theme.VibeBlue
+import com.example.ui.theme.VibeBlueLight
 import com.example.ui.theme.VibeCyan
-import com.example.ui.theme.VibeEmerald
 import com.example.util.DateUtils
 import com.example.util.VoiceRecorderHelper
 import kotlinx.coroutines.delay
 
-fun parseHexColor(hex: String, fallback: Color = VibeEmerald): Color {
+fun parseHexColor(hex: String, fallback: Color = VibeBlue): Color {
     return try {
         val cleaned = hex.trim().removePrefix("#")
         val value = cleaned.toLong(16)
@@ -142,7 +143,7 @@ fun VibeAvatar(
                     .align(Alignment.BottomEnd)
                     .size(size * 0.28f)
                     .clip(CircleShape)
-                    .background(if (isOnline) Color(0xFF10B981) else Color(0xFF64748B))
+                    .background(if (isOnline) VibeBlueLight else Color(0xFF94A3B8))
                     .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
             )
         }
@@ -369,7 +370,7 @@ fun LiveRecordingWaveform(
                         .weight(1f)
                         .height((factor * 22f).dp)
                         .clip(RoundedCornerShape(50))
-                        .background(VibeEmerald)
+                        .background(VibeBlue)
                 )
             }
         }
@@ -382,7 +383,7 @@ fun SupabaseConnectionBadge(
     modifier: Modifier = Modifier
 ) {
     val isConnected = SupabaseClientManager.isConfigured
-    val badgeColor = if (isConnected) VibeEmerald else VibeCyan
+    val badgeColor = if (isConnected) VibeBlue else VibeCyan
     Surface(
         onClick = onClick,
         modifier = modifier,

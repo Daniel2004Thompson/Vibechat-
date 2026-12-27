@@ -17,6 +17,7 @@ import com.example.data.remote.SupabaseProfileDto
 import com.example.data.remote.SupabaseRecoverRequest
 import com.example.data.remote.SupabaseSignUpRequest
 import com.example.data.remote.SupabaseStatusDto
+import com.example.data.remote.SupabaseUserDto
 import com.example.data.remote.SupabaseUserTableDto
 import com.example.data.remote.SupabaseVerifyOtpRequest
 import kotlinx.coroutines.Dispatchers
@@ -623,6 +624,141 @@ class VibeChatRepository(
         }
     }
 
+    suspend fun requestEmailChangeOtp(newEmail: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanEmail = newEmail.trim().lowercase()
+        if (!cleanEmail.contains("@") || !cleanEmail.substringAfter("@").contains(".")) {
+            return@withContext Result.failure(Exception("Please enter a valid new email address"))
+        }
+        val api = SupabaseClientManager.api
+            ?: return@withContext Result.failure(Exception("Cloud service is not initialized"))
+        val token = SupabaseClientManager.currentAccessToken
+            ?: return@withContext Result.failure(Exception("Please sign in again before changing your email address"))
+
+        try {
+            val response = api.updateUser(
+                bearerToken = "Bearer $token",
+                request = mapOf("email" to cleanEmail)
+            )
+            if (response.isSuccessful) {
+                return@withContext Result.success("Verification code sent to $cleanEmail! Check your inbox to confirm.")
+            }
+            val err = SupabaseClientManager.parseSupabaseErrorMessage(
+                response.errorBody()?.string(),
+                "Failed to send email change verification code"
+            )
+            Result.failure(Exception(err))
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Network error while requesting verification code."))
+        }
+    }
+
+    suspend fun verifyEmailChangeOtp(
+        userId: String,
+        newEmail: String,
+        code: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanEmail = newEmail.trim().lowercase()
+        val cleanCode = code.trim()
+        if (cleanCode.length < 6) {
+            return@withContext Result.failure(Exception("Please enter the 6-digit verification code"))
+        }
+        val api = SupabaseClientManager.api
+            ?: return@withContext Result.failure(Exception("Cloud service is not initialized"))
+
+        try {
+            var response = api.verifyEmailOtp(
+                SupabaseVerifyOtpRequest(
+                    email = cleanEmail,
+                    token = cleanCode,
+                    type = "email_change"
+                )
+            )
+            if (!response.isSuccessful || response.body() == null) {
+                val fallback = api.verifyEmailOtp(
+                    SupabaseVerifyOtpRequest(
+                        email = cleanEmail,
+                        token = cleanCode,
+                        type = "email"
+                    )
+                )
+                if (fallback.isSuccessful && fallback.body() != null) {
+                    response = fallback
+                }
+            }
+            if (response.isSuccessful && response.body() != null) {
+                val body = response.body()!!
+                if (!body.accessToken.isNullOrBlank()) {
+                    SupabaseClientManager.currentAccessToken = body.accessToken
+                }
+                val existingProfile = dao.getProfileById(userId)
+                if (existingProfile != null) {
+                    val updated = existingProfile.copy(email = cleanEmail)
+                    dao.upsertProfile(updated)
+                    pushProfileToSupabase(updated)
+                }
+                return@withContext Result.success("Email address updated to $cleanEmail!")
+            }
+            val err = SupabaseClientManager.parseSupabaseErrorMessage(
+                response.errorBody()?.string(),
+                "Invalid or expired verification code"
+            )
+            Result.failure(Exception(err))
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to verify email change code."))
+        }
+    }
+
+    suspend fun changeAccountPassword(
+        email: String,
+        currentPassword: String,
+        newPassword: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanNew = newPassword.trim()
+        if (cleanNew.length < 6) {
+            return@withContext Result.failure(Exception("New password must be at least 6 characters"))
+        }
+        val api = SupabaseClientManager.api
+            ?: return@withContext Result.failure(Exception("Cloud service is not initialized"))
+
+        try {
+            // Re-authenticate with current password if supplied to verify identity and refresh access token
+            var activeToken = SupabaseClientManager.currentAccessToken
+            if (currentPassword.isNotBlank() && email.isNotBlank()) {
+                val authResp = api.signInWithPassword(
+                    request = SupabasePasswordSignInRequest(email = email.trim().lowercase(), password = currentPassword)
+                )
+                if (!authResp.isSuccessful || authResp.body()?.accessToken.isNullOrBlank()) {
+                    val err = SupabaseClientManager.parseSupabaseErrorMessage(
+                        authResp.errorBody()?.string(),
+                        "Current password is incorrect"
+                    )
+                    return@withContext Result.failure(Exception(err))
+                }
+                activeToken = authResp.body()!!.accessToken
+                SupabaseClientManager.currentAccessToken = activeToken
+            }
+
+            if (activeToken.isNullOrBlank()) {
+                return@withContext Result.failure(Exception("Please enter your current password or sign in again"))
+            }
+
+            val updateResp = api.updateUser(
+                bearerToken = "Bearer $activeToken",
+                request = mapOf("password" to cleanNew)
+            )
+            if (updateResp.isSuccessful) {
+                return@withContext Result.success("Password updated successfully!")
+            }
+            val err = SupabaseClientManager.parseSupabaseErrorMessage(
+                updateResp.errorBody()?.string(),
+                "Failed to update password"
+            )
+            Result.failure(Exception(err))
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Network error while updating password."))
+        }
+    }
+
     suspend fun signInWithGoogle(
         idToken: String,
         googleEmail: String,
@@ -753,6 +889,99 @@ class VibeChatRepository(
                 isCloudAuthenticated = api != null,
                 statusMessage = "Welcome, $profileName! Signed in with Google.",
                 avatarUri = entity.avatarUri
+            )
+        )
+    }
+
+    suspend fun signInWithSupabaseOAuthTokens(
+        accessToken: String,
+        refreshToken: String?
+    ): Result<AuthResultData> = withContext(Dispatchers.IO) {
+        SupabaseClientManager.currentAccessToken = accessToken
+        val api = SupabaseClientManager.api
+        var remoteUser: SupabaseUserDto? = null
+        if (api != null) {
+            try {
+                val resp = api.getCurrentUser("Bearer $accessToken")
+                if (resp.isSuccessful) {
+                    remoteUser = resp.body()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val claims = com.example.util.GoogleAuthManager.extractClaimsFromJwt(accessToken)
+        val rawEmail = remoteUser?.email ?: claims?.email
+        if (rawEmail.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Could not verify Google account email from OAuth session"))
+        }
+        val cleanEmail = rawEmail.trim().lowercase()
+        val existing = dao.getProfileByEmail(cleanEmail)
+        val meta = remoteUser?.userMetadata
+        val metaName = (meta?.get("full_name") as? String)
+            ?: (meta?.get("name") as? String)
+            ?: claims?.displayName
+        val defaultName = metaName?.takeIf { it.isNotBlank() }
+            ?: existing?.displayName
+            ?: cleanEmail.substringBefore("@")
+                .replace(".", " ")
+                .replace("_", " ")
+                .split(" ")
+                .filter { it.isNotBlank() }
+                .joinToString(" ") { part ->
+                    part.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                }
+                .ifBlank { cleanEmail }
+        val metaAvatar = (meta?.get("avatar_url") as? String)
+            ?: (meta?.get("picture") as? String)
+            ?: claims?.avatarUrl
+            ?: existing?.avatarUri
+        val generatedUsername = cleanEmail.substringBefore("@").replace(".", "_")
+        val resolvedUsername = (meta?.get("username") as? String)
+            ?: existing?.username
+            ?: (if (cleanEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "miebaka" else generatedUsername)
+        val resolvedColor = (meta?.get("avatar_color") as? String)
+            ?: existing?.avatarColor
+            ?: (if (cleanEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "#00897B" else "#4285F4")
+        val resolvedBio = existing?.bio ?: "Connected via Google Sign-In ✨"
+        val uid = remoteUser?.id?.takeIf { it.isNotBlank() }
+            ?: claims?.userId?.takeIf { it.isNotBlank() }
+            ?: existing?.id
+            ?: ("user_google_" + UUID.randomUUID().toString().take(8))
+
+        val entity = UserProfileEntity(
+            id = uid,
+            email = cleanEmail,
+            username = resolvedUsername,
+            displayName = defaultName,
+            bio = resolvedBio,
+            avatarColor = resolvedColor,
+            avatarUri = metaAvatar,
+            isOnline = true
+        )
+        ensureSeededForUser(
+            userId = uid,
+            email = cleanEmail,
+            displayName = defaultName,
+            username = resolvedUsername,
+            bio = resolvedBio,
+            avatarColor = resolvedColor
+        )
+        pushProfileToSupabase(entity, metaAvatar)
+        syncWithSupabase(uid, cleanEmail)
+
+        Result.success(
+            AuthResultData(
+                userId = uid,
+                email = cleanEmail,
+                displayName = defaultName,
+                username = resolvedUsername,
+                bio = resolvedBio,
+                avatarColor = resolvedColor,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                isCloudAuthenticated = true,
+                statusMessage = "Welcome, $defaultName! Signed in with Google.",
+                avatarUri = metaAvatar
             )
         )
     }
@@ -1725,5 +1954,224 @@ class VibeChatRepository(
         )
         dao.upsertProfile(updated)
         pushProfileToSupabase(updated, remoteAvatarUrl)
+    }
+
+    // --- Supabase Chat (Exact RPC & Table Contract) Helpers ---
+
+    suspend fun syncChatRoomsFromSupabase(currentUserId: String): Result<Int> = withContext(Dispatchers.IO) {
+        val res = com.example.data.remote.SupabaseChatService.fetchVisibleRooms(currentUserId)
+        res.onSuccess { rooms ->
+            rooms.forEach { room ->
+                if (!room.otherUserId.isNullOrBlank()) {
+                    val existingPeer = dao.getProfileById(room.otherUserId)
+                    dao.upsertProfile(
+                        (existingPeer ?: UserProfileEntity(
+                            id = room.otherUserId,
+                            email = "",
+                            username = room.otherUsername.orEmpty(),
+                            displayName = room.name
+                        )).copy(
+                            username = room.otherUsername?.takeIf { it.isNotBlank() } ?: existingPeer?.username.orEmpty(),
+                            displayName = room.name.takeIf { it.isNotBlank() } ?: existingPeer?.displayName ?: "Chat",
+                            isSavedContact = true
+                        )
+                    )
+                }
+                val existingConv = dao.getConversationById(room.roomId)
+                val participantCsv = listOfNotNull(currentUserId.takeIf { it.isNotBlank() }, room.otherUserId)
+                    .distinct()
+                    .joinToString(",")
+                dao.upsertConversation(
+                    (existingConv ?: ConversationEntity(
+                        id = room.roomId,
+                        name = room.name,
+                        isGroup = room.isGroup,
+                        avatarColor = "#00A859",
+                        participantIdsCsv = participantCsv
+                    )).copy(
+                        name = room.name.ifBlank { existingConv?.name ?: "Chat" },
+                        isGroup = room.isGroup,
+                        participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
+                        lastMessageText = room.lastMessageBody,
+                        lastMessageTimestamp = room.lastMessageCreatedAtMillis,
+                        unreadCount = room.unreadCount
+                    )
+                )
+            }
+        }
+        res.map { it.size }
+    }
+
+    suspend fun syncChatMessagesForRoom(
+        roomId: String,
+        currentUserId: String
+    ): Result<List<com.example.data.remote.ChatMessageRowDto>> = withContext(Dispatchers.IO) {
+        val res = com.example.data.remote.SupabaseChatService.fetchRoomMessages(roomId)
+        res.onSuccess { rows ->
+            val entities = rows.map { dto ->
+                val senderProfile = dao.getProfileById(dto.senderId)
+                val replyTarget = dto.replyTo?.let { dao.getMessageById(it) }
+                MessageEntity(
+                    id = dto.id,
+                    conversationId = dto.roomId,
+                    senderId = dto.senderId,
+                    senderName = if (dto.senderId == currentUserId) "You" else (senderProfile?.displayName ?: "User"),
+                    senderAvatarColor = senderProfile?.avatarColor ?: "#00A859",
+                    content = dto.body,
+                    messageType = if (dto.isDeleted) "DELETED" else "TEXT",
+                    replyToMessageId = dto.replyTo,
+                    replyToSenderName = replyTarget?.senderName,
+                    replyToPreview = replyTarget?.content,
+                    deliveryStatus = dto.deliveryStatus,
+                    createdAtMillis = dto.createdAtMillis
+                )
+            }
+            if (entities.isNotEmpty()) {
+                dao.upsertMessages(entities)
+            }
+            refreshConversationPreview(roomId)
+        }
+        res
+    }
+
+    suspend fun ensureRoomPlaceholder(
+        roomId: String,
+        currentUserId: String,
+        peerId: String,
+        peerUsername: String,
+        peerDisplayName: String,
+        peerAvatarUrl: String?
+    ) = withContext(Dispatchers.IO) {
+        if (peerId.isNotBlank()) {
+            val existingPeer = dao.getProfileById(peerId)
+            dao.upsertProfile(
+                (existingPeer ?: UserProfileEntity(
+                    id = peerId,
+                    email = "",
+                    username = peerUsername,
+                    displayName = peerDisplayName.ifBlank { "@$peerUsername" },
+                    avatarColor = "#00A859",
+                    avatarUri = peerAvatarUrl
+                )).copy(
+                    username = peerUsername.ifBlank { existingPeer?.username.orEmpty() },
+                    displayName = peerDisplayName.ifBlank { existingPeer?.displayName ?: "@$peerUsername" },
+                    avatarUri = peerAvatarUrl ?: existingPeer?.avatarUri,
+                    isSavedContact = true
+                )
+            )
+        }
+        val existingConv = dao.getConversationById(roomId)
+        if (existingConv == null) {
+            dao.upsertConversation(
+                ConversationEntity(
+                    id = roomId,
+                    name = peerDisplayName.ifBlank { "@$peerUsername" },
+                    isGroup = false,
+                    avatarColor = "#00A859",
+                    avatarUri = peerAvatarUrl,
+                    participantIdsCsv = listOf(currentUserId, peerId).filter { it.isNotBlank() }.distinct().joinToString(","),
+                    lastMessageText = "",
+                    lastMessageTimestamp = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    suspend fun upsertRemoteChatMessage(
+        dto: com.example.data.remote.ChatMessageRowDto,
+        currentUserId: String,
+        currentUserName: String,
+        currentUserColor: String
+    ) = withContext(Dispatchers.IO) {
+        val existingConv = dao.getConversationById(dto.roomId)
+        if (existingConv == null) {
+            val senderProfile = dao.getProfileById(dto.senderId)
+            dao.upsertConversation(
+                ConversationEntity(
+                    id = dto.roomId,
+                    name = senderProfile?.displayName?.ifBlank { "@${senderProfile.username}" } ?: "Chat",
+                    isGroup = false,
+                    avatarColor = senderProfile?.avatarColor ?: "#00A859",
+                    participantIdsCsv = listOf(currentUserId, dto.senderId).filter { it.isNotBlank() }.distinct().joinToString(","),
+                    lastMessageText = dto.body,
+                    lastMessageTimestamp = dto.createdAtMillis
+                )
+            )
+        }
+        val replyTarget = dto.replyTo?.let { dao.getMessageById(it) }
+        val isMine = dto.senderId == currentUserId
+        val senderProfile = dao.getProfileById(dto.senderId)
+        dao.upsertMessage(
+            MessageEntity(
+                id = dto.id,
+                conversationId = dto.roomId,
+                senderId = dto.senderId,
+                senderName = if (isMine) currentUserName else (senderProfile?.displayName ?: "User"),
+                senderAvatarColor = if (isMine) currentUserColor else (senderProfile?.avatarColor ?: "#00A859"),
+                content = dto.body,
+                messageType = if (dto.isDeleted) "DELETED" else "TEXT",
+                replyToMessageId = dto.replyTo,
+                replyToSenderName = replyTarget?.senderName,
+                replyToPreview = replyTarget?.content,
+                deliveryStatus = dto.deliveryStatus,
+                createdAtMillis = dto.createdAtMillis
+            )
+        )
+        refreshConversationPreview(dto.roomId)
+    }
+
+    suspend fun removeHiddenMessageLocally(messageId: String) = withContext(Dispatchers.IO) {
+        val existing = dao.getMessageById(messageId)
+        dao.deleteMessageById(messageId)
+        if (existing != null) {
+            refreshConversationPreview(existing.conversationId)
+        }
+    }
+
+    suspend fun markMessageDeletedForEveryoneLocally(messageId: String) = withContext(Dispatchers.IO) {
+        val existing = dao.getMessageById(messageId) ?: return@withContext
+        dao.upsertMessage(
+            existing.copy(
+                content = "This message was deleted",
+                messageType = "DELETED"
+            )
+        )
+        refreshConversationPreview(existing.conversationId)
+    }
+
+    suspend fun updateMessageBodyLocally(messageId: String, newBody: String) = withContext(Dispatchers.IO) {
+        val existing = dao.getMessageById(messageId) ?: return@withContext
+        dao.upsertMessage(existing.copy(content = newBody.trim()))
+        refreshConversationPreview(existing.conversationId)
+    }
+
+    suspend fun clearRoomLocally(roomId: String) = withContext(Dispatchers.IO) {
+        dao.clearMessagesForConversation(roomId)
+        val conv = dao.getConversationById(roomId)
+        if (conv != null) {
+            dao.upsertConversation(
+                conv.copy(
+                    lastMessageText = "",
+                    unreadCount = 0
+                )
+            )
+        }
+    }
+
+    suspend fun refreshConversationPreview(roomId: String) = withContext(Dispatchers.IO) {
+        val conv = dao.getConversationById(roomId) ?: return@withContext
+        val msgs = dao.getMessagesForConversationOnce(roomId)
+        if (msgs.isEmpty()) {
+            dao.upsertConversation(conv.copy(lastMessageText = "", unreadCount = 0))
+        } else {
+            val latest = msgs.maxByOrNull { it.createdAtMillis } ?: return@withContext
+            dao.upsertConversation(
+                conv.copy(
+                    lastMessageText = if (latest.messageType == "DELETED") "This message was deleted" else latest.content,
+                    lastMessageTimestamp = latest.createdAtMillis,
+                    lastMessageSenderName = latest.senderName
+                )
+            )
+        }
     }
 }

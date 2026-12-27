@@ -500,7 +500,7 @@ fun ConversationInfoScreen(
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            VibeAvatar(name = currentUserName, avatarColorHex = "#10B981", size = 42.dp)
+                            VibeAvatar(name = currentUserName, avatarColorHex = "#0066E6", size = 42.dp)
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("$currentUserName (You)", fontWeight = FontWeight.Bold)

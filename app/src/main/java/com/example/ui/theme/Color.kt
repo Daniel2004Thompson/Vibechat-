@@ -2,58 +2,73 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// VibeChat Core Palette (Inspired by Chat-Connect / VibeChat Emerald & Midnight Aesthetic)
-val VibeEmerald = Color(0xFF10B981)
-val VibeEmeraldDark = Color(0xFF059669)
-val VibeEmeraldLight = Color(0xFF34D399)
-val VibeEmeraldContainer = Color(0xFF064E3B)
-val VibeOnEmeraldContainer = Color(0xFFA7F3D0)
+// VibeChat Core Palette (Crisp White, Royal Blue, Sky Blue & Deep Navy)
+val VibeBlue = Color(0xFF0066E6)
+val VibeBlueDark = Color(0xFF0052CC)
+val VibeBlueLight = Color(0xFF1DA1FF)
+val VibeSkyBlue = Color(0xFF38BDF8)
+val VibeBlueContainer = Color(0xFFE6F1FF)
+val VibeOnBlueContainer = Color(0xFF082F63)
+val VibeBlueTint = Color(0xFFEAF3FE)
 
-val VibeCyan = Color(0xFF06B6D4)
-val VibeCyanDark = Color(0xFF0891B2)
-val VibeViolet = Color(0xFF8B5CF6)
-val VibeCoral = Color(0xFFF43F5E)
+// Compatibility aliases mapped strictly to the new pure-blue VibeChat palette
+val VibeEmerald = VibeBlue
+val VibeEmeraldDark = VibeBlueDark
+val VibeEmeraldLight = VibeBlueLight
+val VibeEmeraldContainer = VibeBlueContainer
+val VibeOnEmeraldContainer = VibeOnBlueContainer
+val VibeEmeraldTint = VibeBlueTint
+
+val VibeNavy = Color(0xFF0B1F44)
+val VibeSlateText = Color(0xFF536B87)
+val VibePlaceholder = Color(0xFF7B90A8)
+val VibeBorder = Color(0xFFD4E0EE)
+
+val VibeCyan = Color(0xFF0088FF)
+val VibeCyanDark = Color(0xFF005EC4)
+val VibeViolet = Color(0xFF6366F1)
+val VibeCoral = Color(0xFFE53955)
 val VibeAmber = Color(0xFFF59E0B)
 
-// Dark Theme Surfaces
-val DarkBackground = Color(0xFF0B1120)
-val DarkSurface = Color(0xFF111827)
-val DarkSurfaceVariant = Color(0xFF1E293B)
-val DarkSurfaceElevated = Color(0xFF26334D)
-val DarkOnSurface = Color(0xFFF8FAFC)
-val DarkOnSurfaceVariant = Color(0xFF94A3B8)
-val DarkOutline = Color(0xFF334155)
+// Dark Theme Surfaces (when user explicitly switches to Dark Mode)
+val DarkBackground = Color(0xFF081426)
+val DarkSurface = Color(0xFF0F1E36)
+val DarkSurfaceVariant = Color(0xFF162A47)
+val DarkSurfaceElevated = Color(0xFF1E3659)
+val DarkOnSurface = Color(0xFFF4F8FC)
+val DarkOnSurfaceVariant = Color(0xFF9BB2CC)
+val DarkOutline = Color(0xFF2B4568)
 
-// Light Theme Surfaces
-val LightBackground = Color(0xFFF8FAFC)
+// Light Theme Surfaces (default VibeChat aesthetic from reference design)
+val LightBackground = Color(0xFFFFFFFF)
 val LightSurface = Color(0xFFFFFFFF)
-val LightSurfaceVariant = Color(0xFFF1F5F9)
-val LightSurfaceElevated = Color(0xFFE2E8F0)
-val LightOnSurface = Color(0xFF0F172A)
-val LightOnSurfaceVariant = Color(0xFF64748B)
-val LightOutline = Color(0xFFCBD5E1)
+val LightSurfaceVariant = Color(0xFFF3F7FC)
+val LightSurfaceElevated = Color(0xFFEAF3FE)
+val LightOnSurface = Color(0xFF0B1F44)
+val LightOnSurfaceVariant = Color(0xFF536B87)
+val LightOutline = Color(0xFFD4E0EE)
 
 // Avatar & Status Gradient Palettes
 val AvatarColors = listOf(
-    "#10B981", // Emerald
+    "#0066E6", // VibeChat Royal Blue
+    "#0088FF", // VibeChat Sky Blue
     "#06B6D4", // Cyan
-    "#6366F1", // Indigo
-    "#8B5CF6", // Violet
+    "#4F46E5", // Indigo
+    "#7C3AED", // Violet
     "#EC4899", // Pink
     "#F43F5E", // Rose
-    "#F59E0B", // Amber
-    "#3B82F6"  // Blue
+    "#F59E0B"  // Amber
 )
 
 val StatusBackgroundColors = listOf(
-    "#0F172A", // Midnight Slate
-    "#065F46", // Deep Emerald
-    "#1E1B4B", // Deep Indigo
-    "#4C1D95", // Royal Violet
+    "#0B1F44", // Deep Navy
+    "#0052CC", // VibeChat Royal Blue
+    "#0077E6", // VibeChat Ocean Blue
+    "#0C4A6E", // Deep Sky
+    "#3730A3", // Royal Indigo
     "#831843", // Crimson Rose
-    "#0C4A6E", // Ocean Cyan
     "#78350F", // Warm Amber
-    "#14532D"  // Forest Green
+    "#1E3A8A"  // Midnight Blue
 )
 
 enum class ChatAccentTheme(
@@ -66,40 +81,40 @@ enum class ChatAccentTheme(
 ) {
     EMERALD(
         id = "emerald",
-        label = "Emerald Vibe",
-        primary = Color(0xFF10B981),
-        secondary = Color(0xFF06B6D4),
-        outgoingBubbleDark = Color(0xFF065F46),
-        outgoingBubbleLight = Color(0xFFD1FAE5)
+        label = "Vibe Blue",
+        primary = Color(0xFF0066E6),
+        secondary = Color(0xFF1DA1FF),
+        outgoingBubbleDark = Color(0xFF0E4A8A),
+        outgoingBubbleLight = Color(0xFFE3F0FF)
     ),
     CYBER_CYAN(
         id = "cyan",
-        label = "Cyber Teal",
-        primary = Color(0xFF06B6D4),
-        secondary = Color(0xFF3B82F6),
-        outgoingBubbleDark = Color(0xFF155E75),
-        outgoingBubbleLight = Color(0xFFCFFAFE)
+        label = "Sky Blue",
+        primary = Color(0xFF0088FF),
+        secondary = Color(0xFF38BDF8),
+        outgoingBubbleDark = Color(0xFF0C4A6E),
+        outgoingBubbleLight = Color(0xFFE0F2FE)
     ),
     ELECTRIC_INDIGO(
         id = "indigo",
-        label = "Electric Indigo",
-        primary = Color(0xFF6366F1),
-        secondary = Color(0xFF8B5CF6),
-        outgoingBubbleDark = Color(0xFF3730A3),
+        label = "Indigo",
+        primary = Color(0xFF4F46E5),
+        secondary = Color(0xFF0066E6),
+        outgoingBubbleDark = Color(0xFF312E81),
         outgoingBubbleLight = Color(0xFFE0E7FF)
     ),
     SUNSET_ROSE(
         id = "rose",
-        label = "Sunset Coral",
-        primary = Color(0xFFF43F5E),
+        label = "Coral",
+        primary = Color(0xFFE53955),
         secondary = Color(0xFFFB923C),
         outgoingBubbleDark = Color(0xFF881337),
         outgoingBubbleLight = Color(0xFFFFE4E6)
     ),
     ROYAL_AMETHYST(
         id = "amethyst",
-        label = "Royal Amethyst",
-        primary = Color(0xFF8B5CF6),
+        label = "Amethyst",
+        primary = Color(0xFF7C3AED),
         secondary = Color(0xFFEC4899),
         outgoingBubbleDark = Color(0xFF4C1D95),
         outgoingBubbleLight = Color(0xFFEDE9FE)

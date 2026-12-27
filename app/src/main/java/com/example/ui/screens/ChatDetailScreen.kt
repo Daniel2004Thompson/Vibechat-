@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.InsertDriveFile
@@ -116,6 +117,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -129,8 +131,10 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.UserProfileEntity
 import com.example.ui.components.LiveRecordingWaveform
 import com.example.ui.components.VibeAvatar
+import com.example.ui.components.VibeChatThreadBackground
 import com.example.ui.components.VoiceWaveformPlayer
 import com.example.ui.components.parseHexColor
+import com.example.ui.theme.VibeBlue
 import com.example.util.DateUtils
 import com.example.util.VoiceRecorderHelper
 import kotlinx.coroutines.delay
@@ -151,6 +155,9 @@ fun ChatDetailScreen(
     translateState: TranslateState = TranslateState.Idle,
     addWordState: AddWordState = AddWordState.Idle,
     isContactBlocked: Boolean = false,
+    isPeerOnline: Boolean = false,
+    isPeerTyping: Boolean = false,
+    editedMessageIds: Set<String> = emptySet(),
     onToggleBlockContact: () -> Unit = {},
     onBack: () -> Unit,
     onOpenInfo: () -> Unit,
@@ -160,6 +167,11 @@ fun ChatDetailScreen(
     onToggleReaction: (String, String) -> Unit,
     onToggleStar: (String) -> Unit,
     onDeleteMessage: (String) -> Unit,
+    onDeleteForMe: (String) -> Unit = onDeleteMessage,
+    onDeleteForEveryone: (String) -> Unit = {},
+    onEditMessage: (String, String) -> Unit = { _, _ -> },
+    onClearChat: () -> Unit = {},
+    onTypingChanged: (Boolean) -> Unit = {},
     onMessageInputChanged: (String) -> Unit = {},
     onAddWordToDictionary: (String) -> Unit = {},
     onRewriteText: (String, String, (String) -> Unit) -> Unit = { _, _, _ -> },
@@ -185,6 +197,8 @@ fun ChatDetailScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showBlockConfirmDialog by remember { mutableStateOf(false) }
     var showUnblockConfirmDialog by remember { mutableStateOf(false) }
+    var showClearChatConfirmDialog by remember { mutableStateOf(false) }
+    var messageBeingEdited by remember { mutableStateOf<MessageEntity?>(null) }
 
     val spellCheckVisualTransformation = remember(spellCheckState, messageInput) {
         if (spellCheckState is SpellCheckState.Suggestions && spellCheckState.corrections.isNotEmpty()) {
@@ -267,6 +281,7 @@ fun ChatDetailScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            onTypingChanged(false)
             voiceRecorderHelper.cancelRecording()
             voiceRecorderHelper.stopPlayback()
         }
@@ -321,11 +336,11 @@ fun ChatDetailScreen(
                         otherContact?.displayName ?: conversation?.name ?: "Conversation"
                     }
                     val displayAvatarColor = if (isSelfChat) {
-                        conversation?.avatarColor ?: "#10B981"
+                        conversation?.avatarColor ?: "#0066E6"
                     } else if (conversation?.isGroup == true) {
                         conversation.avatarColor
                     } else {
-                        otherContact?.avatarColor ?: conversation?.avatarColor ?: "#10B981"
+                        otherContact?.avatarColor ?: conversation?.avatarColor ?: "#0066E6"
                     }
                     val displayAvatarUri = if (isSelfChat) {
                         conversation?.avatarUri
@@ -340,7 +355,7 @@ fun ChatDetailScreen(
                         avatarColorHex = displayAvatarColor,
                         avatarUri = displayAvatarUri,
                         size = 42.dp,
-                        isOnline = if (isSelfChat) true else (otherContact?.isOnline ?: true),
+                        isOnline = if (isSelfChat) true else isPeerOnline,
                         showOnlineIndicator = conversation?.isGroup == false && !isSelfChat,
                         isGroup = conversation?.isGroup == true
                     )
@@ -370,13 +385,23 @@ fun ChatDetailScreen(
                             "${conversation.participantIds().size} members • Tap for group info"
                         } else if (isContactBlocked) {
                             "Blocked"
+                        } else if (isPeerTyping) {
+                            "typing…"
+                        } else if (isPeerOnline) {
+                            "Online"
                         } else {
-                            "${otherContact?.statusText ?: "Online"} • Active now"
+                            otherContact?.statusText?.takeIf { it.isNotBlank() && !it.equals("Online", ignoreCase = true) } ?: "Offline"
+                        }
+                        val subtitleColor = when {
+                            isContactBlocked -> MaterialTheme.colorScheme.error
+                            isPeerTyping || isPeerOnline || isSelfChat -> VibeBlue
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
                         }
                         Text(
                             text = subtitle,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isContactBlocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                            fontWeight = if (isPeerTyping) FontWeight.SemiBold else FontWeight.Normal,
+                            color = subtitleColor
                         )
                     }
                 }
@@ -416,7 +441,7 @@ fun ChatDetailScreen(
                     Icon(
                         imageVector = Icons.Default.Info,
                         contentDescription = "Conversation Info",
-                        tint = MaterialTheme.colorScheme.primary
+                        tint = MaterialTheme.colorScheme.secondary
                     )
                 }
 
@@ -446,6 +471,22 @@ fun ChatDetailScreen(
                                 showOverflowMenu = false
                                 onOpenInfo()
                             }
+                        )
+
+                        DropdownMenuItem(
+                            text = { Text("Clear chat") },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                showClearChatConfirmDialog = true
+                            },
+                            modifier = Modifier.testTag("menu_clear_chat")
                         )
 
                         if (conversation?.isGroup != true && !isSelfChat) {
@@ -497,15 +538,21 @@ fun ChatDetailScreen(
             }
         }
 
-        // Messages List
-        LazyColumn(
-            state = listState,
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), thickness = 1.dp)
+
+        // Messages List with subtle VibeChat mint/sky wave backdrop
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxWidth()
         ) {
+            VibeChatThreadBackground(isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             if (isSelfChat) {
                 item(key = "self_chat_info_card") {
                     Card(
@@ -588,6 +635,7 @@ fun ChatDetailScreen(
                     message = msg,
                     isGroup = conversation?.isGroup == true,
                     isOutgoing = isOutgoing,
+                    isEdited = editedMessageIds.contains(msg.id),
                     voiceRecorderHelper = voiceRecorderHelper,
                     translateState = translateState,
                     onLongPress = { selectedMessageForActions = msg },
@@ -631,6 +679,9 @@ fun ChatDetailScreen(
                 }
             }
         }
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), thickness = 1.dp)
 
         // Quick Emoji Picker Strip
         AnimatedVisibility(visible = !isContactBlocked && showEmojiStrip) {
@@ -1075,6 +1126,7 @@ fun ChatDetailScreen(
                             value = messageInput,
                             onValueChange = {
                                 messageInput = it
+                                onTypingChanged(it.isNotBlank())
                                 onMessageInputChanged(it)
                             },
                             placeholder = { Text("Message…") },
@@ -1082,10 +1134,10 @@ fun ChatDetailScreen(
                             shape = RoundedCornerShape(24.dp),
                             visualTransformation = spellCheckVisualTransformation,
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                focusedContainerColor = MaterialTheme.colorScheme.surface,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                                 focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = Color.Transparent
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline
                             ),
                             modifier = Modifier
                                 .weight(1f)
@@ -1099,6 +1151,7 @@ fun ChatDetailScreen(
                                 onClick = {
                                     onSendText(messageInput, "TEXT", null)
                                     messageInput = ""
+                                    onTypingChanged(false)
                                     onMessageInputChanged("")
                                     onDismissSpellCheck()
                                 },
@@ -1131,13 +1184,13 @@ fun ChatDetailScreen(
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
+                                    .background(MaterialTheme.colorScheme.primary)
                                     .testTag("record_voice_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Mic,
                                     contentDescription = "Record voice note",
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = MaterialTheme.colorScheme.onPrimary
                                 )
                             }
                         }
@@ -1149,85 +1202,114 @@ fun ChatDetailScreen(
 
     // Message Action & Reaction Dialog
     selectedMessageForActions?.let { targetMsg ->
+        val isTargetOutgoing = targetMsg.senderId == currentUserId ||
+            (currentEmail.isNotBlank() && targetMsg.senderId.equals(currentEmail, ignoreCase = true)) ||
+            (currentCanonicalId.isNotBlank() && targetMsg.senderId.equals(currentCanonicalId, ignoreCase = true))
+        val isTargetDeleted = targetMsg.messageType == "DELETED"
+
         AlertDialog(
             onDismissRequest = { selectedMessageForActions = null },
             title = { Text("Message Options") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        listOf("❤️", "😂", "🔥", "👍", "🎉", "😮").forEach { emoji ->
-                            Surface(
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!isTargetDeleted) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            listOf("❤️", "😂", "🔥", "👍", "🎉", "😮").forEach { emoji ->
+                                Surface(
+                                    onClick = {
+                                        onToggleReaction(targetMsg.id, emoji)
+                                        selectedMessageForActions = null
+                                    },
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceVariant
+                                ) {
+                                    Text(
+                                        text = emoji,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isTargetOutgoing && targetMsg.messageType == "TEXT") {
+                            TextButton(
                                 onClick = {
-                                    onToggleReaction(targetMsg.id, emoji)
+                                    messageBeingEdited = targetMsg
                                     selectedMessageForActions = null
                                 },
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.surfaceVariant
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("edit_message_button")
                             ) {
-                                Text(
-                                    text = emoji,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    modifier = Modifier.padding(10.dp)
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
                                 )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Edit Message", color = MaterialTheme.colorScheme.primary)
                             }
+                        }
+
+                        TextButton(
+                            onClick = {
+                                messageForTranslation = targetMsg
+                                showLanguagePickerDialog = true
+                                selectedMessageForActions = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("translate_message_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Translate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Translate with AI", color = MaterialTheme.colorScheme.primary)
+                        }
+
+                        TextButton(
+                            onClick = {
+                                onSelectReply(targetMsg)
+                                selectedMessageForActions = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Reply to Message")
+                        }
+
+                        TextButton(
+                            onClick = {
+                                onToggleStar(targetMsg.id)
+                                selectedMessageForActions = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                if (targetMsg.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                                contentDescription = null
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(if (targetMsg.isStarred) "Remove Star" else "Star Message")
                         }
                     }
 
                     TextButton(
                         onClick = {
-                            messageForTranslation = targetMsg
-                            showLanguagePickerDialog = true
+                            onDeleteForMe(targetMsg.id)
                             selectedMessageForActions = null
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("translate_message_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Translate,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Translate with AI", color = MaterialTheme.colorScheme.primary)
-                    }
-
-                    TextButton(
-                        onClick = {
-                            onSelectReply(targetMsg)
-                            selectedMessageForActions = null
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Reply to Message")
-                    }
-
-                    TextButton(
-                        onClick = {
-                            onToggleStar(targetMsg.id)
-                            selectedMessageForActions = null
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            if (targetMsg.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
-                            contentDescription = null
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (targetMsg.isStarred) "Remove Star" else "Star Message")
-                    }
-
-                    TextButton(
-                        onClick = {
-                            onDeleteMessage(targetMsg.id)
-                            selectedMessageForActions = null
-                        },
-                        modifier = Modifier.fillMaxWidth()
+                            .testTag("delete_for_me_button")
                     ) {
                         Icon(
                             Icons.Default.DeleteOutline,
@@ -1235,13 +1317,118 @@ fun ChatDetailScreen(
                             tint = MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Delete Message", color = MaterialTheme.colorScheme.error)
+                        Text("Delete for me", color = MaterialTheme.colorScheme.error)
+                    }
+
+                    if (isTargetOutgoing && !isTargetDeleted) {
+                        TextButton(
+                            onClick = {
+                                onDeleteForEveryone(targetMsg.id)
+                                selectedMessageForActions = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("delete_for_everyone_button")
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Delete for everyone", color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { selectedMessageForActions = null }) {
                     Text("Close")
+                }
+            }
+        )
+    }
+
+    // Edit Message Dialog
+    messageBeingEdited?.let { editing ->
+        var editedText by remember(editing.id) { mutableStateOf(editing.content) }
+        AlertDialog(
+            onDismissRequest = { messageBeingEdited = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Edit Message") },
+            text = {
+                OutlinedTextField(
+                    value = editedText,
+                    onValueChange = { editedText = it },
+                    placeholder = { Text("Enter updated message") },
+                    maxLines = 5,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_message_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = editedText.trim()
+                        if (cleaned.isNotBlank() && cleaned != editing.content) {
+                            onEditMessage(editing.id, cleaned)
+                        }
+                        messageBeingEdited = null
+                    },
+                    enabled = editedText.trim().isNotBlank(),
+                    modifier = Modifier.testTag("confirm_edit_message_button")
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { messageBeingEdited = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Clear Chat Confirmation Dialog
+    if (showClearChatConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearChatConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Clear chat?") },
+            text = {
+                Text("This clears all visible messages in this chat for you. Chats with no visible messages are hidden from your list.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearChatConfirmDialog = false
+                        onClearChat()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_clear_chat_button")
+                ) {
+                    Text("Clear Chat")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearChatConfirmDialog = false }) {
+                    Text("Cancel")
                 }
             }
         )
@@ -1584,11 +1771,13 @@ private fun MessageBubbleItem(
     message: MessageEntity,
     isGroup: Boolean,
     isOutgoing: Boolean,
+    isEdited: Boolean = false,
     voiceRecorderHelper: VoiceRecorderHelper,
     translateState: TranslateState = TranslateState.Idle,
     onLongPress: () -> Unit,
     onQuickReaction: (String) -> Unit
 ) {
+    val isDeleted = message.messageType == "DELETED"
     val context = LocalContext.current
     if (message.messageType == "VIBE_CARD") {
         Box(
@@ -1632,13 +1821,19 @@ private fun MessageBubbleItem(
     val bubbleContainerColor = if (isOutgoing) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
-        MaterialTheme.colorScheme.surfaceVariant
+        MaterialTheme.colorScheme.surface
     }
 
     val bubbleTextColor = if (isOutgoing) {
         MaterialTheme.colorScheme.onPrimaryContainer
     } else {
         MaterialTheme.colorScheme.onSurface
+    }
+
+    val bubbleBorder = if (isOutgoing) {
+        BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
+    } else {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
     }
 
     Column(
@@ -1654,6 +1849,8 @@ private fun MessageBubbleItem(
                     onLongClick = onLongPress
                 ),
             shape = bubbleShape,
+            border = bubbleBorder,
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             colors = CardDefaults.cardColors(containerColor = bubbleContainerColor)
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -1757,8 +1954,15 @@ private fun MessageBubbleItem(
                     Spacer(modifier = Modifier.height(6.dp))
                 }
 
-                // Voice Note Player or Text Content
-                if (message.messageType == "VOICE") {
+                // Voice Note Player, Deleted Notice, or Text Content
+                if (isDeleted) {
+                    Text(
+                        text = "This message was deleted",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                        color = bubbleTextColor.copy(alpha = 0.6f)
+                    )
+                } else if (message.messageType == "VOICE") {
                     VoiceWaveformPlayer(
                         mediaUri = message.mediaUri,
                         durationSec = message.voiceDurationSec,
@@ -1858,36 +2062,43 @@ private fun MessageBubbleItem(
                             modifier = Modifier.size(13.dp)
                         )
                     }
+                    if (isEdited && !isDeleted) {
+                        Text(
+                            text = "(edited)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                            color = bubbleTextColor.copy(alpha = 0.6f)
+                        )
+                    }
                     Text(
                         text = DateUtils.formatMessageTime(message.createdAtMillis),
                         style = MaterialTheme.typography.labelSmall,
                         color = bubbleTextColor.copy(alpha = 0.65f)
                     )
-                    if (isOutgoing) {
-                        if (message.deliveryStatus == "READ") {
-                            Icon(
-                                imageVector = Icons.Default.DoneAll,
-                                contentDescription = "Read by recipient",
-                                tint = Color(0xFF34B7F1), // WhatsApp double blue check
-                                modifier = Modifier.size(16.dp)
-                            )
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
+                    if (isOutgoing && !isDeleted) {
+                        when (message.deliveryStatus.uppercase()) {
+                            "READ" -> {
+                                Icon(
+                                    imageVector = Icons.Default.DoneAll,
+                                    contentDescription = "Read",
+                                    tint = VibeBlue,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            "DELIVERED" -> {
+                                Icon(
+                                    imageVector = Icons.Default.DoneAll,
+                                    contentDescription = "Delivered",
+                                    tint = bubbleTextColor.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            else -> {
                                 Icon(
                                     imageVector = Icons.Default.Check,
-                                    contentDescription = "Sent - Waiting for recipient to open",
+                                    contentDescription = "Sent",
                                     tint = bubbleTextColor.copy(alpha = 0.65f),
                                     modifier = Modifier.size(14.dp)
-                                )
-                                // WhatsApp-style special indicator for unopened message:
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF25D366))
                                 )
                             }
                         }

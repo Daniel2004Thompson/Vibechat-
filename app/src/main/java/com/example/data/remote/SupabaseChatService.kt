@@ -1,0 +1,772 @@
+package com.example.data.remote
+
+import com.example.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+
+data class ChatProfileDto(
+    val id: String,
+    val username: String?,
+    val displayName: String,
+    val avatarUrl: String? = null
+)
+
+data class ExactSearchUserDto(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val avatarUrl: String? = null
+)
+
+data class ChatRoomSummaryDto(
+    val roomId: String,
+    val name: String,
+    val otherUserId: String?,
+    val otherUsername: String?,
+    val isGroup: Boolean,
+    val lastMessageId: String,
+    val lastMessageBody: String,
+    val lastMessageSenderId: String?,
+    val lastMessageCreatedAtMillis: Long,
+    val lastMessageStatus: String,
+    val visibleMessageCount: Int,
+    val unreadCount: Int
+)
+
+data class ChatMessageRowDto(
+    val id: String,
+    val roomId: String,
+    val senderId: String,
+    val body: String,
+    val replyTo: String?,
+    val createdAtMillis: Long,
+    val editedAtMillis: Long?,
+    val isEdited: Boolean,
+    val isDeleted: Boolean,
+    val deliveryStatus: String // SENT, DELIVERED, READ
+)
+
+/**
+ * Direct client for the user's existing Supabase chat tables and RPCs.
+ * Does NOT create or modify any tables or RLS rules.
+ *
+ * Exact contracts honored:
+ *  - RPC set_username(p_username)
+ *  - RPC search_user(p_username)
+ *  - RPC start_chat_by_username(p_username)
+ *  - INSERT chat_messages: ONLY { room_id, body, reply_to }
+ *  - INSERT chat_hidden: ONLY { message_id }
+ *  - RPC delete_for_everyone(p_id)
+ *  - RPC edit_message(p_id, p_body)
+ *  - RPC clear_chat(p_room)
+ *  - RPC mark_chat(p_room, p_read)
+ *  - INSERT chat_blocks: ONLY { blocked_id }
+ */
+object SupabaseChatService {
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun baseUrl(): String {
+        val raw = SupabaseClientManager.rawUrl.trimEnd('/')
+        return raw.ifBlank { SupabaseClientManager.DEFAULT_ACCESS_POINT_URL }
+    }
+
+    private fun buildRequest(
+        pathAndQuery: String,
+        method: String = "GET",
+        jsonBody: String? = null,
+        preferHeader: String? = null
+    ): Request {
+        val base = baseUrl()
+        val normalizedPath = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
+        val url = "$base$normalizedPath"
+
+        val builder = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .header("x-target-path", normalizedPath)
+
+        val anonKey = BuildConfig.SUPABASE_ANON_KEY
+        if (anonKey.isNotBlank()) {
+            builder.header("apikey", anonKey)
+        }
+
+        val token = SupabaseClientManager.currentAccessToken
+        if (!token.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $token")
+        }
+
+        if (!preferHeader.isNullOrBlank()) {
+            builder.header("Prefer", preferHeader)
+        }
+
+        val body = jsonBody?.toRequestBody(jsonMediaType)
+        when (method.uppercase()) {
+            "POST" -> builder.post(body ?: "{}".toRequestBody(jsonMediaType))
+            "DELETE" -> builder.delete(body)
+            "PATCH" -> builder.patch(body ?: "{}".toRequestBody(jsonMediaType))
+            else -> builder.get()
+        }
+        return builder.build()
+    }
+
+    private fun execute(request: Request): Pair<Int, String> {
+        httpClient.newCall(request).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            return resp.code to bodyStr
+        }
+    }
+
+    private fun extractError(code: Int, body: String, fallback: String): String {
+        if (code == 401 && SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return "Please sign in with your account first."
+        }
+        return SupabaseClientManager.parseSupabaseErrorMessage(body, "$fallback (HTTP $code)")
+    }
+
+    private fun encodeQueryValue(value: String): String =
+        URLEncoder.encode(value, "UTF-8")
+
+    // --- 1. Username ---
+
+    /**
+     * Checks the current user's row in chat_profiles to see if username is already set.
+     */
+    suspend fun fetchMyProfile(userId: String): Result<ChatProfileDto?> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Not signed in"))
+        }
+        try {
+            val encodedId = encodeQueryValue(userId)
+            var (code, body) = execute(buildRequest("/rest/v1/chat_profiles?id=eq.$encodedId&select=*&limit=1"))
+            if (code == 400 && body.contains("column", ignoreCase = true)) {
+                val alt = execute(buildRequest("/rest/v1/chat_profiles?user_id=eq.$encodedId&select=*&limit=1"))
+                code = alt.first
+                body = alt.second
+            }
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to load profile")))
+            }
+            val arr = JSONArray(body.ifBlank { "[]" })
+            if (arr.length() == 0) return@withContext Result.success(null)
+            val obj = arr.getJSONObject(0)
+            val id = obj.optString("id").ifBlank { obj.optString("user_id", userId) }
+            val username = obj.optString("username").takeIf { it.isNotBlank() && it != "null" }
+            val displayName = obj.optString("display_name")
+                .ifBlank { obj.optString("full_name") }
+                .ifBlank { username.orEmpty() }
+            val avatarUrl = obj.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" }
+            Result.success(ChatProfileDto(id = id, username = username, displayName = displayName, avatarUrl = avatarUrl))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Calls RPC set_username(p_username).
+     */
+    suspend fun setUsername(username: String): Result<String> = withContext(Dispatchers.IO) {
+        val clean = username.trim().removePrefix("@").lowercase()
+        if (clean.isBlank()) {
+            return@withContext Result.failure(Exception("Please enter a username"))
+        }
+        try {
+            val payload = JSONObject().put("p_username", clean).toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/set_username", method = "POST", jsonBody = payload))
+            if (code in 200..299) {
+                Result.success(clean)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not set username")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // --- 2. Strict exact username search & start chat ---
+
+    /**
+     * Calls RPC search_user(p_username) ONLY when user taps Search with a full username.
+     * Never lists or suggests users.
+     */
+    suspend fun searchUserExact(username: String): Result<ExactSearchUserDto?> = withContext(Dispatchers.IO) {
+        val clean = username.trim().removePrefix("@")
+        if (clean.isBlank()) {
+            return@withContext Result.success(null)
+        }
+        try {
+            val payload = JSONObject().put("p_username", clean).toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/search_user", method = "POST", jsonBody = payload))
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "User search failed")))
+            }
+            val trimmed = body.trim()
+            if (trimmed.isBlank() || trimmed == "null" || trimmed == "[]") {
+                return@withContext Result.success(null)
+            }
+            val obj: JSONObject? = when {
+                trimmed.startsWith("[") -> {
+                    val arr = JSONArray(trimmed)
+                    if (arr.length() > 0) arr.optJSONObject(0) else null
+                }
+                trimmed.startsWith("{") -> JSONObject(trimmed)
+                else -> null
+            }
+            if (obj == null) return@withContext Result.success(null)
+            val id = obj.optString("id").ifBlank { obj.optString("user_id") }
+            val foundUsername = obj.optString("username").ifBlank { clean }
+            if (id.isBlank() && foundUsername.isBlank()) return@withContext Result.success(null)
+            val displayName = obj.optString("display_name")
+                .ifBlank { obj.optString("full_name") }
+                .ifBlank { foundUsername }
+            val avatarUrl = obj.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" }
+            Result.success(
+                ExactSearchUserDto(
+                    id = id.ifBlank { foundUsername },
+                    username = foundUsername,
+                    displayName = displayName,
+                    avatarUrl = avatarUrl
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Calls RPC start_chat_by_username(p_username) and returns the created/existing room ID.
+     */
+    suspend fun startChatByUsername(username: String): Result<String> = withContext(Dispatchers.IO) {
+        val clean = username.trim().removePrefix("@")
+        if (clean.isBlank()) {
+            return@withContext Result.failure(Exception("Username is required"))
+        }
+        try {
+            val payload = JSONObject().put("p_username", clean).toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/start_chat_by_username", method = "POST", jsonBody = payload))
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Could not start chat")))
+            }
+            val roomId = parseRoomIdResponse(body)
+            if (roomId.isNullOrBlank()) {
+                Result.failure(Exception("Chat room was created, but no room ID was returned by the database."))
+            } else {
+                Result.success(roomId)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun parseRoomIdResponse(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank() || trimmed == "null") return null
+        if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            return trimmed.removeSurrounding("\"").takeIf { it.isNotBlank() }
+        }
+        if (trimmed.startsWith("{")) {
+            val obj = JSONObject(trimmed)
+            return obj.optString("room_id")
+                .ifBlank { obj.optString("id") }
+                .ifBlank { obj.optString("start_chat_by_username") }
+                .takeIf { it.isNotBlank() && it != "null" }
+        }
+        if (trimmed.startsWith("[")) {
+            val arr = JSONArray(trimmed)
+            if (arr.length() == 0) return null
+            val first = arr.get(0)
+            return when (first) {
+                is String -> first.takeIf { it.isNotBlank() }
+                is JSONObject -> first.optString("room_id")
+                    .ifBlank { first.optString("id") }
+                    .takeIf { it.isNotBlank() && it != "null" }
+                else -> first.toString().takeIf { it.isNotBlank() }
+            }
+        }
+        return trimmed.takeIf { it.isNotBlank() }
+    }
+
+    // --- 3. Send Message (ONLY room_id, body, reply_to) ---
+
+    suspend fun sendMessage(
+        roomId: String,
+        messageBody: String,
+        replyTo: String? = null
+    ): Result<ChatMessageRowDto?> = withContext(Dispatchers.IO) {
+        val cleanBody = messageBody.trim()
+        if (cleanBody.isBlank()) {
+            return@withContext Result.failure(Exception("Message cannot be empty"))
+        }
+        try {
+            // Strictly insert ONLY room_id, body, and reply_to into chat_messages
+            val payload = JSONObject().apply {
+                put("room_id", roomId)
+                put("body", cleanBody)
+                if (replyTo.isNullOrBlank()) {
+                    put("reply_to", JSONObject.NULL)
+                } else {
+                    put("reply_to", replyTo)
+                }
+            }.toString()
+
+            val (code, body) = execute(
+                buildRequest(
+                    pathAndQuery = "/rest/v1/chat_messages",
+                    method = "POST",
+                    jsonBody = payload,
+                    preferHeader = "return=representation"
+                )
+            )
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to send message")))
+            }
+            val parsed = parseMessagesArray(body, emptySet()).firstOrNull()
+            Result.success(parsed)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // --- 4. Delete for me, Delete for everyone, Edit, Clear chat ---
+
+    /**
+     * Delete for me: inserts ONLY { message_id } into chat_hidden.
+     */
+    suspend fun deleteForMe(messageId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().put("message_id", messageId).toString()
+            val (code, body) = execute(
+                buildRequest(
+                    pathAndQuery = "/rest/v1/chat_hidden",
+                    method = "POST",
+                    jsonBody = payload,
+                    preferHeader = "return=minimal"
+                )
+            )
+            if (code in 200..299 || code == 409) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not hide message")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Delete for everyone: RPC delete_for_everyone(p_id).
+     */
+    suspend fun deleteForEveryone(messageId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().put("p_id", messageId).toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/delete_for_everyone", method = "POST", jsonBody = payload))
+            if (code in 200..299) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not delete message for everyone")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Edit message: RPC edit_message(p_id, p_body).
+     */
+    suspend fun editMessage(messageId: String, newBody: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val clean = newBody.trim()
+        if (clean.isBlank()) {
+            return@withContext Result.failure(Exception("Edited message cannot be empty"))
+        }
+        try {
+            val payload = JSONObject()
+                .put("p_id", messageId)
+                .put("p_body", clean)
+                .toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/edit_message", method = "POST", jsonBody = payload))
+            if (code in 200..299) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not edit message")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Clear or delete chat: RPC clear_chat(p_room).
+     */
+    suspend fun clearChat(roomId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().put("p_room", roomId).toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/clear_chat", method = "POST", jsonBody = payload))
+            if (code in 200..299) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not clear chat")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // --- 5. Ticks & Block ---
+
+    /**
+     * Ticks: RPC mark_chat(p_room, p_read).
+     */
+    suspend fun markChat(roomId: String, read: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject()
+                .put("p_room", roomId)
+                .put("p_read", read)
+                .toString()
+            val (code, body) = execute(buildRequest("/rest/v1/rpc/mark_chat", method = "POST", jsonBody = payload))
+            if (code in 200..299) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not update chat ticks")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Block user: inserts ONLY { blocked_id } into chat_blocks.
+     */
+    suspend fun blockUser(blockedId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().put("blocked_id", blockedId).toString()
+            val (code, body) = execute(
+                buildRequest(
+                    pathAndQuery = "/rest/v1/chat_blocks",
+                    method = "POST",
+                    jsonBody = payload,
+                    preferHeader = "return=minimal"
+                )
+            )
+            if (code in 200..299 || code == 409) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not block user")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unblockUser(blockedId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val encoded = encodeQueryValue(blockedId)
+            val (code, body) = execute(buildRequest("/rest/v1/chat_blocks?blocked_id=eq.$encoded", method = "DELETE"))
+            if (code in 200..299) {
+                Result.success(Unit)
+            } else {
+                Result.failure(Exception(extractError(code, body, "Could not unblock user")))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchBlockedUserIds(): Result<Set<String>> = withContext(Dispatchers.IO) {
+        try {
+            val (code, body) = execute(buildRequest("/rest/v1/chat_blocks?select=blocked_id"))
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to load blocked users")))
+            }
+            val arr = JSONArray(body.ifBlank { "[]" })
+            val set = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optString("blocked_id")
+                if (!id.isNullOrBlank()) set.add(id)
+            }
+            Result.success(set)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchHiddenMessageIds(): Result<Set<String>> = withContext(Dispatchers.IO) {
+        try {
+            val (code, body) = execute(buildRequest("/rest/v1/chat_hidden?select=message_id"))
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to load hidden messages")))
+            }
+            val arr = JSONArray(body.ifBlank { "[]" })
+            val set = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optString("message_id")
+                if (!id.isNullOrBlank()) set.add(id)
+            }
+            Result.success(set)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // --- 6. Fetch messages & rooms (hiding chats with no visible messages) ---
+
+    suspend fun fetchRoomMessages(roomId: String, hiddenIds: Set<String>? = null): Result<List<ChatMessageRowDto>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val hidden = hiddenIds ?: fetchHiddenMessageIds().getOrDefault(emptySet())
+                val encodedRoom = encodeQueryValue(roomId)
+                val (code, body) = execute(
+                    buildRequest("/rest/v1/chat_messages?room_id=eq.$encodedRoom&order=created_at.asc&select=*")
+                )
+                if (code !in 200..299) {
+                    return@withContext Result.failure(Exception(extractError(code, body, "Failed to load messages")))
+                }
+                Result.success(parseMessagesArray(body, hidden))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    /**
+     * Fetches the user's rooms from chat_rooms / chat_members / chat_messages,
+     * filters out hidden messages from chat_hidden, and strictly EXCLUDES any room
+     * that has zero visible messages.
+     */
+    suspend fun fetchVisibleRooms(currentUserId: String): Result<List<ChatRoomSummaryDto>> =
+        withContext(Dispatchers.IO) {
+            if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                return@withContext Result.failure(Exception("Not signed in"))
+            }
+            try {
+                val hiddenIds = fetchHiddenMessageIds().getOrDefault(emptySet())
+
+                val (msgCode, msgBody) = execute(
+                    buildRequest("/rest/v1/chat_messages?select=*&order=created_at.asc")
+                )
+                if (msgCode !in 200..299) {
+                    return@withContext Result.failure(Exception(extractError(msgCode, msgBody, "Failed to load chats")))
+                }
+                val visibleMessages = parseMessagesArray(msgBody, hiddenIds)
+                if (visibleMessages.isEmpty()) {
+                    return@withContext Result.success(emptyList())
+                }
+
+                // Group visible messages by room — rooms without visible messages are automatically excluded!
+                val groupedByRoom = visibleMessages.groupBy { it.roomId }
+
+                // Optional metadata lookups for rooms & peer members (never listing strangers!)
+                val roomMeta = fetchRoomNames(groupedByRoom.keys)
+                val peerInfoByRoom = fetchPeerInfoForRooms(groupedByRoom.keys, currentUserId)
+
+                val summaries = groupedByRoom.mapNotNull { (roomId, msgs) ->
+                    val nonEmpty = msgs.filter { !it.isDeleted || it.body.isNotBlank() }
+                    if (nonEmpty.isEmpty()) return@mapNotNull null
+
+                    val latest = nonEmpty.maxByOrNull { it.createdAtMillis } ?: return@mapNotNull null
+                    val peer = peerInfoByRoom[roomId]
+                    val meta = roomMeta[roomId]
+                    val displayName = meta?.first?.takeIf { it.isNotBlank() }
+                        ?: peer?.displayName?.takeIf { it.isNotBlank() }
+                        ?: peer?.username?.let { "@$it" }
+                        ?: "Chat"
+                    val isGroup = meta?.second ?: false
+                    val unread = nonEmpty.count {
+                        it.senderId != currentUserId && it.deliveryStatus != "READ" && !it.isDeleted
+                    }
+
+                    ChatRoomSummaryDto(
+                        roomId = roomId,
+                        name = displayName,
+                        otherUserId = peer?.id,
+                        otherUsername = peer?.username,
+                        isGroup = isGroup,
+                        lastMessageId = latest.id,
+                        lastMessageBody = if (latest.isDeleted) "This message was deleted" else latest.body,
+                        lastMessageSenderId = latest.senderId,
+                        lastMessageCreatedAtMillis = latest.createdAtMillis,
+                        lastMessageStatus = latest.deliveryStatus,
+                        visibleMessageCount = nonEmpty.size,
+                        unreadCount = unread
+                    )
+                }.sortedByDescending { it.lastMessageCreatedAtMillis }
+
+                Result.success(summaries)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    private fun fetchRoomNames(roomIds: Set<String>): Map<String, Pair<String?, Boolean>> {
+        if (roomIds.isEmpty()) return emptyMap()
+        return try {
+            val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
+            val (code, body) = execute(buildRequest("/rest/v1/chat_rooms?id=in.($inList)&select=*"))
+            if (code !in 200..299) return emptyMap()
+            val arr = JSONArray(body.ifBlank { "[]" })
+            buildMap {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val name = obj.optString("name")
+                        .ifBlank { obj.optString("title") }
+                        .takeIf { it.isNotBlank() && it != "null" }
+                    val isGroup = obj.optBoolean("is_group", false) ||
+                        obj.optString("type").equals("group", ignoreCase = true)
+                    put(id, name to isGroup)
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun fetchPeerInfoForRooms(roomIds: Set<String>, currentUserId: String): Map<String, ChatProfileDto> {
+        if (roomIds.isEmpty()) return emptyMap()
+        return try {
+            val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
+            val (code, body) = execute(buildRequest("/rest/v1/chat_members?room_id=in.($inList)&select=*"))
+            if (code !in 200..299) return emptyMap()
+            val arr = JSONArray(body.ifBlank { "[]" })
+            val peerIdByRoom = mutableMapOf<String, String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val roomId = obj.optString("room_id")
+                val memberId = obj.optString("user_id").ifBlank { obj.optString("member_id") }
+                if (roomId.isNotBlank() && memberId.isNotBlank() && memberId != currentUserId) {
+                    peerIdByRoom[roomId] = memberId
+                }
+            }
+            val uniquePeerIds = peerIdByRoom.values.toSet()
+            if (uniquePeerIds.isEmpty()) return emptyMap()
+
+            val peerIn = uniquePeerIds.joinToString(",") { encodeQueryValue(it) }
+            var (pCode, pBody) = execute(buildRequest("/rest/v1/chat_profiles?id=in.($peerIn)&select=*"))
+            if (pCode == 400 && pBody.contains("column", ignoreCase = true)) {
+                val alt = execute(buildRequest("/rest/v1/chat_profiles?user_id=in.($peerIn)&select=*"))
+                pCode = alt.first
+                pBody = alt.second
+            }
+            if (pCode !in 200..299) {
+                return peerIdByRoom.mapValues { (_, uid) ->
+                    ChatProfileDto(id = uid, username = null, displayName = "Chat")
+                }
+            }
+            val profilesArr = JSONArray(pBody.ifBlank { "[]" })
+            val profileMap = mutableMapOf<String, ChatProfileDto>()
+            for (i in 0 until profilesArr.length()) {
+                val obj = profilesArr.optJSONObject(i) ?: continue
+                val pid = obj.optString("id").ifBlank { obj.optString("user_id") }
+                if (pid.isBlank()) continue
+                val uname = obj.optString("username").takeIf { it.isNotBlank() && it != "null" }
+                val dName = obj.optString("display_name")
+                    .ifBlank { obj.optString("full_name") }
+                    .ifBlank { uname?.let { "@$it" } ?: "Chat" }
+                val avatar = obj.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" }
+                profileMap[pid] = ChatProfileDto(id = pid, username = uname, displayName = dName, avatarUrl = avatar)
+            }
+            peerIdByRoom.mapValues { (_, uid) ->
+                profileMap[uid] ?: ChatProfileDto(id = uid, username = null, displayName = "Chat")
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun parseMessageRow(obj: JSONObject): ChatMessageRowDto? {
+        val id = obj.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val senderId = obj.optString("sender_id")
+            .ifBlank { obj.optString("user_id") }
+            .ifBlank { obj.optString("author_id") }
+        val isDeleted = obj.optBoolean("is_deleted", false) ||
+            (obj.has("deleted_at") && !obj.isNull("deleted_at") && obj.optString("deleted_at").isNotBlank())
+        val rawBody = obj.optString("body").ifBlank { obj.optString("content") }
+        val body = if (isDeleted) "This message was deleted" else rawBody
+        val replyTo = obj.optString("reply_to").takeIf { it.isNotBlank() && it != "null" }
+
+        val createdAtMillis = parseTimestampMillis(
+            obj.optString("created_at")
+                .ifBlank { obj.optString("inserted_at") }
+        )
+        val editedRaw = obj.optString("edited_at")
+            .ifBlank { obj.optString("updated_at") }
+            .takeIf { it.isNotBlank() && it != "null" }
+        val editedMillis = editedRaw?.let { parseTimestampMillis(it) }
+        val isEdited = obj.optBoolean("is_edited", false) ||
+            (editedMillis != null && editedMillis > createdAtMillis + 1500L && !isDeleted)
+
+        val status = when {
+            !obj.isNull("read_at") && obj.optString("read_at").isNotBlank() -> "READ"
+            obj.optString("status").equals("read", ignoreCase = true) -> "READ"
+            obj.optString("delivery_status").equals("READ", ignoreCase = true) -> "READ"
+            !obj.isNull("delivered_at") && obj.optString("delivered_at").isNotBlank() -> "DELIVERED"
+            obj.optString("status").equals("delivered", ignoreCase = true) -> "DELIVERED"
+            obj.optString("delivery_status").equals("DELIVERED", ignoreCase = true) -> "DELIVERED"
+            else -> "SENT"
+        }
+
+        return ChatMessageRowDto(
+            id = id,
+            roomId = roomId,
+            senderId = senderId,
+            body = body,
+            replyTo = replyTo,
+            createdAtMillis = createdAtMillis,
+            editedAtMillis = editedMillis,
+            isEdited = isEdited,
+            isDeleted = isDeleted,
+            deliveryStatus = status
+        )
+    }
+
+    private fun parseMessagesArray(rawJson: String, hiddenIds: Set<String>): List<ChatMessageRowDto> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isBlank() || trimmed == "null") return emptyList()
+        val arr = if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONArray().put(JSONObject(trimmed))
+        val out = mutableListOf<ChatMessageRowDto>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val dto = parseMessageRow(obj) ?: continue
+            if (!hiddenIds.contains(dto.id)) {
+                out.add(dto)
+            }
+        }
+        return out
+    }
+
+    private fun parseTimestampMillis(raw: String?): Long {
+        if (raw.isNullOrBlank() || raw == "null") return System.currentTimeMillis()
+        raw.toLongOrNull()?.let { num ->
+            return if (num < 10_000_000_000L) num * 1000L else num
+        }
+        return try {
+            Instant.parse(raw).toEpochMilli()
+        } catch (_: Exception) {
+            try {
+                // Handle Postgres "+00:00" or space-separated timestamps
+                val normalized = raw.replace(" ", "T").let {
+                    if (it.endsWith("+00")) "${it}:00" else it
+                }
+                Instant.parse(normalized).toEpochMilli()
+            } catch (_: Exception) {
+                System.currentTimeMillis()
+            }
+        }
+    }
+}

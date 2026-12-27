@@ -39,11 +39,19 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MailOutline
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
 import com.example.BuildConfig
 import com.example.R
+import com.example.ui.components.VibeChatAppIconImage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,6 +108,8 @@ fun SettingsTabScreen(
     onSetNotifications: (Boolean) -> Unit,
     onSetVibration: (Boolean) -> Unit,
     onSyncSupabase: () -> Unit,
+    onOpenChangeEmail: () -> Unit = {},
+    onOpenChangePassword: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     var showEditProfileDialog by remember { mutableStateOf(false) }
@@ -224,6 +234,96 @@ fun SettingsTabScreen(
             }
         }
 
+        // Account & Security Card (Change Email Address & Change Password)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                    Text(
+                        text = "Account & Security",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenChangeEmail() }
+                            .testTag("settings_change_email_row")
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MailOutline,
+                            contentDescription = "Change Email Address",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Change Email Address",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = session.email.ifBlank { "Update your linked email" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenChangePassword() }
+                            .testTag("settings_change_password_row")
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Change Password",
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Change Password",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Keep your account secure",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         // Hardware Keystore Vault & Proxy Card (Zero APK Keys)
         item {
             Card(
@@ -322,14 +422,18 @@ fun SettingsTabScreen(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("DARK" to "Dark", "LIGHT" to "Light", "SYSTEM" to "Auto").forEach { (mode, label) ->
+                        listOf(
+                            Triple("LIGHT", "Light", Icons.Default.LightMode),
+                            Triple("DARK", "Dark", Icons.Default.DarkMode),
+                            Triple("SYSTEM", "Auto", Icons.Default.BrightnessAuto)
+                        ).forEach { (mode, label, icon) ->
                             FilterChip(
                                 selected = session.darkMode == mode,
                                 onClick = { onSetDarkMode(mode) },
                                 label = { Text(label) },
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Default.DarkMode,
+                                        imageVector = icon,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -553,14 +657,7 @@ fun SettingsTabScreen(
                         .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_app_logo),
-                        contentDescription = "VibeChat Logo",
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clip(RoundedCornerShape(14.dp)),
-                        contentScale = ContentScale.Crop
-                    )
+                    VibeChatAppIconImage(size = 58.dp)
                     Spacer(modifier = Modifier.width(14.dp))
                     Column {
                         Text(
@@ -570,14 +667,14 @@ fun SettingsTabScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Chat • Connect • Vibe",
+                            text = "Connect • Chat • Be You",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Version ${BuildConfig.VERSION_NAME} • Hardware Vault & Cloud Sync",
+                            text = "Version ${BuildConfig.VERSION_NAME} • Secure Cloud Sync",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

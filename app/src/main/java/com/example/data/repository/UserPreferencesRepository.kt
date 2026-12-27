@@ -18,16 +18,17 @@ data class UserSessionPrefs(
     val username: String = "",
     val bio: String = "Hey there! I'm vibing on VibeChat ✨",
     val statusText: String = "Available",
-    val avatarColor: String = "#10B981",
+    val avatarColor: String = "#00A859",
     val avatarUri: String? = null,
     val accessToken: String? = null,
     val refreshToken: String? = null,
-    val darkMode: String = "DARK", // DARK, LIGHT, SYSTEM
+    val darkMode: String = "LIGHT", // LIGHT, DARK, SYSTEM
     val accentThemeId: String = "emerald",
     val readReceiptsEnabled: Boolean = true,
     val onlineStatusVisible: Boolean = true,
     val notificationsEnabled: Boolean = true,
-    val vibrationEnabled: Boolean = true
+    val vibrationEnabled: Boolean = true,
+    val rememberedLogin: String = ""
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -50,6 +51,7 @@ class UserPreferencesRepository(private val context: Context) {
         val ONLINE_STATUS = booleanPreferencesKey("online_status")
         val NOTIFICATIONS = booleanPreferencesKey("notifications")
         val VIBRATION = booleanPreferencesKey("vibration")
+        val REMEMBERED_LOGIN = stringPreferencesKey("remembered_login")
     }
 
     val sessionFlow: Flow<UserSessionPrefs> = context.dataStore.data.map { prefs ->
@@ -61,16 +63,17 @@ class UserPreferencesRepository(private val context: Context) {
             username = prefs[Keys.USERNAME] ?: "",
             bio = prefs[Keys.BIO] ?: "Hey there! I'm vibing on VibeChat ✨",
             statusText = prefs[Keys.STATUS_TEXT] ?: "Available",
-            avatarColor = prefs[Keys.AVATAR_COLOR] ?: "#10B981",
+            avatarColor = prefs[Keys.AVATAR_COLOR] ?: "#00A859",
             avatarUri = prefs[Keys.AVATAR_URI],
             accessToken = prefs[Keys.ACCESS_TOKEN],
             refreshToken = prefs[Keys.REFRESH_TOKEN],
-            darkMode = prefs[Keys.DARK_MODE] ?: "DARK",
+            darkMode = prefs[Keys.DARK_MODE] ?: "LIGHT",
             accentThemeId = prefs[Keys.ACCENT_THEME] ?: "emerald",
             readReceiptsEnabled = prefs[Keys.READ_RECEIPTS] ?: true,
             onlineStatusVisible = prefs[Keys.ONLINE_STATUS] ?: true,
             notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
-            vibrationEnabled = prefs[Keys.VIBRATION] ?: true
+            vibrationEnabled = prefs[Keys.VIBRATION] ?: true,
+            rememberedLogin = prefs[Keys.REMEMBERED_LOGIN] ?: ""
         )
     }
 
@@ -134,6 +137,22 @@ class UserPreferencesRepository(private val context: Context) {
                 prefs[Keys.AVATAR_URI] = avatarUri
             } else {
                 prefs.remove(Keys.AVATAR_URI)
+            }
+        }
+    }
+
+    suspend fun updateEmail(newEmail: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.EMAIL] = newEmail.trim().lowercase()
+        }
+    }
+
+    suspend fun setRememberedLogin(login: String) {
+        context.dataStore.edit { prefs ->
+            if (login.isBlank()) {
+                prefs.remove(Keys.REMEMBERED_LOGIN)
+            } else {
+                prefs[Keys.REMEMBERED_LOGIN] = login.trim()
             }
         }
     }

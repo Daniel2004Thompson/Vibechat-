@@ -54,6 +54,11 @@ interface SupabaseApiService {
         @Body request: SupabaseVerifyOtpRequest
     ): Response<SupabaseAuthResponse>
 
+    @GET("auth/v1/user")
+    suspend fun getCurrentUser(
+        @Header("Authorization") bearerToken: String
+    ): Response<SupabaseUserDto>
+
     @retrofit2.http.PUT("auth/v1/user")
     suspend fun updateUser(
         @Header("Authorization") bearerToken: String,

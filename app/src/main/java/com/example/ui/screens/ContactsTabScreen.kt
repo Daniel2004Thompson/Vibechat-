@@ -55,6 +55,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.UserProfileEntity
+import com.example.ui.components.ExactUserSearchState
+import com.example.ui.components.ExactUsernameSearchCard
 import com.example.ui.components.VibeAvatar
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.AvatarColors
@@ -65,14 +67,17 @@ fun ContactsTabScreen(
     contacts: List<UserProfileEntity>,
     searchQuery: String,
     selectedFilter: ContactFilterType,
-    supabaseResults: List<UserProfileEntity> = emptyList(),
+    exactUserSearchState: ExactUserSearchState = ExactUserSearchState.Idle,
+    isStartingExactChat: Boolean = false,
+    onlineUserIds: Set<String> = emptySet(),
+    onSearchExactUser: (String) -> Unit = {},
+    onStartChatByExactUsername: (String) -> Unit = {},
     currentUserDisplayName: String = "",
     currentUserUsername: String = "",
     onOpenSelfChat: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
     onFilterChange: (ContactFilterType) -> Unit,
     onStartChatWithContact: (UserProfileEntity) -> Unit,
-    onAddSupabaseContact: (UserProfileEntity) -> Unit = {},
     onToggleFavorite: (String) -> Unit,
     onToggleBlock: (String) -> Unit,
     onAddContact: (String, String, String, String, String) -> Unit
@@ -80,7 +85,7 @@ fun ContactsTabScreen(
     var showAddContactDialog by remember { mutableStateOf(false) }
     var selectedContactDetail by remember { mutableStateOf<UserProfileEntity?>(null) }
 
-    val onlineContacts = contacts.filter { it.isOnline && !it.isBlocked }
+    val onlineContacts = contacts.filter { (onlineUserIds.contains(it.id) || it.isOnline) && !it.isBlocked }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -120,7 +125,7 @@ fun ContactsTabScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search by name, @username, or email…") },
+                placeholder = { Text("Filter saved contacts…") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -130,12 +135,12 @@ fun ContactsTabScreen(
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -151,11 +156,28 @@ fun ContactsTabScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(ContactFilterType.entries) { filter ->
+                    val isSelected = selectedFilter == filter
                     FilterChip(
-                        selected = selectedFilter == filter,
+                        selected = isSelected,
                         onClick = { onFilterChange(filter) },
-                        label = { Text(filter.label) },
-                        shape = RoundedCornerShape(50)
+                        label = {
+                            Text(
+                                text = filter.label,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        shape = RoundedCornerShape(50),
+                        colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ),
+                        border = androidx.compose.material3.FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                            selectedBorderColor = MaterialTheme.colorScheme.primary
+                        )
                     )
                 }
             }
@@ -167,6 +189,16 @@ fun ContactsTabScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                item(key = "exact_username_lookup") {
+                    ExactUsernameSearchCard(
+                        searchState = exactUserSearchState,
+                        isStartingChat = isStartingExactChat,
+                        onSearchExactUsername = onSearchExactUser,
+                        onStartChatByUsername = onStartChatByExactUsername,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                    )
+                }
+
                 // WhatsApp-style "Message yourself" entry
                 val cleanQuery = searchQuery.trim().removePrefix("@").lowercase()
                 val showSelfCard = cleanQuery.isBlank() ||
@@ -284,7 +316,7 @@ fun ContactsTabScreen(
                     }
                 }
 
-                if (contacts.isEmpty() && supabaseResults.isEmpty()) {
+                if (contacts.isEmpty()) {
                     item {
                         Card(
                             modifier = Modifier
@@ -309,106 +341,17 @@ fun ContactsTabScreen(
                                 )
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Text(
-                                    text = if (searchQuery.isNotBlank()) "No contacts matching \"$searchQuery\"" else "No Contacts Added Yet",
+                                    text = if (searchQuery.isNotBlank()) "No saved contacts matching \"$searchQuery\"" else "No Saved Contacts Yet",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "To chat with someone, search their @username using the search bar above or tap Add.",
+                                    text = "To find someone on VibeChat, type their exact full username above and tap Search.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                                 )
-                            }
-                        }
-                    }
-                }
-
-                if (searchQuery.isNotBlank() && supabaseResults.isNotEmpty()) {
-                    item {
-                        Text(
-                            text = "Found on Cloud (${supabaseResults.size})",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
-                        )
-                    }
-
-                    items(supabaseResults, key = { "cloud_user_${it.id}" }) { remoteUser ->
-                        val isAlreadySaved = contacts.any { it.id == remoteUser.id }
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp)),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                VibeAvatar(
-                                    name = remoteUser.displayName,
-                                    avatarColorHex = remoteUser.avatarColor,
-                                    avatarUri = remoteUser.avatarUri,
-                                    size = 48.dp
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = remoteUser.displayName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = if (remoteUser.email.isNotBlank()) "@${remoteUser.username} • ${remoteUser.email}" else "@${remoteUser.username}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = remoteUser.bio,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (!isAlreadySaved) {
-                                        IconButton(
-                                            onClick = { onAddSupabaseContact(remoteUser) },
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.PersonAdd,
-                                                contentDescription = "Add to contacts",
-                                                tint = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
-                                    Button(
-                                        onClick = { onStartChatWithContact(remoteUser) },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        shape = RoundedCornerShape(12.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.Chat,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Chat", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
                             }
                         }
                     }
@@ -435,7 +378,7 @@ fun ContactsTabScreen(
                                 avatarColorHex = contact.avatarColor,
                                 avatarUri = contact.avatarUri,
                                 size = 50.dp,
-                                isOnline = contact.isOnline,
+                                isOnline = onlineUserIds.contains(contact.id) || contact.isOnline,
                                 showOnlineIndicator = true
                             )
                             Spacer(modifier = Modifier.width(14.dp))
@@ -582,7 +525,7 @@ fun ContactsTabScreen(
                         avatarColorHex = contact.avatarColor,
                         avatarUri = contact.avatarUri,
                         size = 48.dp,
-                        isOnline = contact.isOnline,
+                        isOnline = onlineUserIds.contains(contact.id) || contact.isOnline,
                         showOnlineIndicator = true
                     )
                     Spacer(modifier = Modifier.width(12.dp))

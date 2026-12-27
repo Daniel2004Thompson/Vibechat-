@@ -66,6 +66,8 @@ import androidx.compose.ui.res.painterResource
 import com.example.R
 import com.example.data.local.ConversationEntity
 import com.example.data.local.UserProfileEntity
+import com.example.ui.components.ExactUserSearchState
+import com.example.ui.components.ExactUsernameSearchCard
 import com.example.ui.components.SupabaseConnectionBadge
 import com.example.ui.components.VibeAvatar
 import com.example.ui.viewmodel.ChatFilterType
@@ -77,15 +79,18 @@ fun ChatsTabScreen(
     conversations: List<ConversationEntity>,
     searchQuery: String,
     selectedFilter: ChatFilterType,
-    peopleSearchResults: List<UserProfileEntity> = emptyList(),
     allContacts: List<UserProfileEntity> = emptyList(),
     currentUserId: String = "",
     currentEmail: String = "",
     currentCanonicalId: String = "",
+    exactUserSearchState: ExactUserSearchState = ExactUserSearchState.Idle,
+    isStartingExactChat: Boolean = false,
+    onlineUserIds: Set<String> = emptySet(),
+    onSearchExactUser: (String) -> Unit = {},
+    onStartChatByExactUsername: (String) -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
     onFilterChange: (ChatFilterType) -> Unit,
     onOpenConversation: (String) -> Unit,
-    onStartChatWithContact: (UserProfileEntity) -> Unit = {},
     onCreateGroupClick: () -> Unit,
     onNewDirectChatClick: () -> Unit,
     onOpenSelfChat: () -> Unit = {},
@@ -106,33 +111,21 @@ fun ChatsTabScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_app_logo),
-                        contentDescription = "VibeChat Logo",
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp)),
-                        contentScale = ContentScale.Crop
+                Column {
+                    com.example.ui.components.VibeChatInlineHeaderLogo(
+                        logoSize = 36.dp,
+                        fontSize = androidx.compose.ui.unit.TextUnit(24f, androidx.compose.ui.unit.TextUnitType.Sp),
+                        useThemeOnDark = true
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "VibeChat",
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        SupabaseConnectionBadge(onClick = onSupabaseBadgeClick)
-                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    SupabaseConnectionBadge(onClick = onSupabaseBadgeClick)
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Surface(
                         onClick = onCreateGroupClick,
                         shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        color = MaterialTheme.colorScheme.primaryContainer,
                         modifier = Modifier.testTag("create_group_top_button")
                     ) {
                         Row(
@@ -149,7 +142,8 @@ fun ChatsTabScreen(
                             Text(
                                 text = "New Group",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
@@ -160,7 +154,7 @@ fun ChatsTabScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search chats or messages…") },
+                placeholder = { Text("Filter your chats…") },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Default.Search,
@@ -176,12 +170,12 @@ fun ChatsTabScreen(
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -209,8 +203,15 @@ fun ChatsTabScreen(
                         },
                         shape = RoundedCornerShape(50),
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
-                            selectedLabelColor = MaterialTheme.colorScheme.primary
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                            selectedBorderColor = MaterialTheme.colorScheme.primary
                         ),
                         modifier = Modifier.testTag("chat_filter_${filter.name.lowercase()}")
                     )
@@ -219,7 +220,17 @@ fun ChatsTabScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            if (conversations.isEmpty() && peopleSearchResults.isEmpty()) {
+            ExactUsernameSearchCard(
+                searchState = exactUserSearchState,
+                isStartingChat = isStartingExactChat,
+                onSearchExactUsername = onSearchExactUser,
+                onStartChatByUsername = onStartChatByExactUsername,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (conversations.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -235,15 +246,16 @@ fun ChatsTabScreen(
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = if (searchQuery.isNotBlank()) "No conversations matching \"$searchQuery\"" else "No matching conversations",
+                            text = if (searchQuery.isNotBlank()) "No conversations matching \"$searchQuery\"" else "No visible chats yet",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = if (searchQuery.isNotBlank()) "Search by username (e.g. @miebaka, @daniel) or email above to start a chat." else "Tap the button below to start a new direct chat, group, or message yourself.",
+                            text = "Type someone's exact full username above and tap Search to start a private chat.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         FilledTonalButton(
@@ -267,93 +279,6 @@ fun ChatsTabScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // When searching, show matching Supabase authentication users at the top
-                    if (searchQuery.isNotBlank() && peopleSearchResults.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = "Start Chat with Supabase User (${peopleSearchResults.size})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
-                            )
-                        }
-
-                        items(peopleSearchResults, key = { "chat_search_user_${it.id}" }) { remoteUser ->
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp)),
-                                shape = RoundedCornerShape(18.dp),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                                )
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    VibeAvatar(
-                                        name = remoteUser.displayName,
-                                        avatarColorHex = remoteUser.avatarColor,
-                                        avatarUri = remoteUser.avatarUri,
-                                        size = 48.dp
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = remoteUser.displayName,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "@${remoteUser.username} • ${remoteUser.email}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = remoteUser.bio,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Button(
-                                        onClick = { onStartChatWithContact(remoteUser) },
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                                        shape = RoundedCornerShape(12.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.AutoMirrored.Filled.Chat,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Chat")
-                                    }
-                                }
-                            }
-                        }
-
-                        if (conversations.isNotEmpty()) {
-                            item {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(
-                                    text = "Recent Conversations",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                    }
                     items(conversations, key = { it.id }) { conv ->
                         val otherId = if (!conv.isGroup) {
                             conv.participantIds().firstOrNull { 
@@ -403,7 +328,7 @@ fun ChatsTabScreen(
                                     avatarColorHex = itemAvatarColor,
                                     avatarUri = itemAvatarUri,
                                     size = 54.dp,
-                                    isOnline = otherContact?.isOnline ?: true,
+                                    isOnline = (otherId != null && onlineUserIds.contains(otherId)) || (otherContact?.isOnline == true),
                                     showOnlineIndicator = !conv.isGroup,
                                     isGroup = conv.isGroup
                                 )
@@ -584,7 +509,7 @@ fun ChatsTabScreen(
                             tint = MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text("Delete Conversation", color = MaterialTheme.colorScheme.error)
+                        Text("Clear / Delete Chat", color = MaterialTheme.colorScheme.error)
                     }
                 }
             },

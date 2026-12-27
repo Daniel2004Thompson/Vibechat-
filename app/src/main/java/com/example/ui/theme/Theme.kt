@@ -1,6 +1,5 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -17,28 +16,28 @@ val LocalChatAccentTheme = staticCompositionLocalOf { ChatAccentTheme.EMERALD }
 val VibeChatShapes = Shapes(
     extraSmall = RoundedCornerShape(8.dp),
     small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
     extraLarge = RoundedCornerShape(28.dp)
 )
 
 @Composable
 fun VibeChatTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = false,
     accentTheme: ChatAccentTheme = ChatAccentTheme.EMERALD,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) {
         darkColorScheme(
             primary = accentTheme.primary,
-            onPrimary = Color(0xFF042F2E),
+            onPrimary = Color.White,
             primaryContainer = accentTheme.outgoingBubbleDark,
-            onPrimaryContainer = Color(0xFFECFDF5),
+            onPrimaryContainer = Color(0xFFEAF3FE),
             secondary = accentTheme.secondary,
-            onSecondary = Color(0xFF082F49),
+            onSecondary = Color.White,
             secondaryContainer = DarkSurfaceElevated,
             onSecondaryContainer = DarkOnSurface,
-            tertiary = VibeViolet,
+            tertiary = VibeBlueLight,
             background = DarkBackground,
             onBackground = DarkOnSurface,
             surface = DarkSurface,
@@ -53,12 +52,12 @@ fun VibeChatTheme(
             primary = accentTheme.primary,
             onPrimary = Color.White,
             primaryContainer = accentTheme.outgoingBubbleLight,
-            onPrimaryContainer = Color(0xFF064E3B),
+            onPrimaryContainer = VibeNavy,
             secondary = accentTheme.secondary,
             onSecondary = Color.White,
-            secondaryContainer = LightSurfaceElevated,
-            onSecondaryContainer = LightOnSurface,
-            tertiary = VibeViolet,
+            secondaryContainer = VibeBlueTint,
+            onSecondaryContainer = VibeNavy,
+            tertiary = VibeBlue,
             background = LightBackground,
             onBackground = LightOnSurface,
             surface = LightSurface,

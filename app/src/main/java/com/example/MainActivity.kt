@@ -1,9 +1,12 @@
 package com.example
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -59,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.screens.AuthFlowScreen
+import com.example.ui.screens.ChangeEmailScreen
+import com.example.ui.screens.ChangePasswordScreen
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsTabScreen
 import com.example.ui.screens.ContactsTabScreen
@@ -66,6 +71,7 @@ import com.example.ui.screens.ConversationInfoScreen
 import com.example.ui.screens.CreateGroupScreen
 import com.example.ui.screens.CreateStatusScreen
 import com.example.ui.screens.SettingsTabScreen
+import com.example.ui.screens.SetUsernameRequiredDialog
 import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.StatusStoryViewerScreen
 import com.example.ui.screens.StatusTabScreen
@@ -92,21 +98,48 @@ private enum class OverlayRoute {
     CONVERSATION_INFO,
     CREATE_GROUP,
     CREATE_STATUS,
-    VIEW_STATUS
+    VIEW_STATUS,
+    CHANGE_EMAIL,
+    CHANGE_PASSWORD
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingOAuthUriState = mutableStateOf<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        captureAuthCallbackIntent(intent)
         setContent {
-            VibeChatRootApp()
+            val pendingOAuthUri by pendingOAuthUriState
+            VibeChatRootApp(
+                pendingOAuthUri = pendingOAuthUri,
+                onConsumeOAuthUri = { pendingOAuthUriState.value = null }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureAuthCallbackIntent(intent)
+    }
+
+    private fun captureAuthCallbackIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("vibechat", ignoreCase = true) &&
+            data.host.equals("auth-callback", ignoreCase = true)
+        ) {
+            pendingOAuthUriState.value = data
         }
     }
 }
 
 @Composable
-fun VibeChatRootApp() {
+fun VibeChatRootApp(
+    pendingOAuthUri: Uri? = null,
+    onConsumeOAuthUri: () -> Unit = {}
+) {
     val context = LocalContext.current
     val viewModel: VibeChatViewModel = viewModel(
         factory = VibeChatViewModel.provideFactory(context)
@@ -121,12 +154,18 @@ fun VibeChatRootApp() {
     val starredMessages by viewModel.starredMessages.collectAsStateWithLifecycle()
 
     val chatSearchQuery by viewModel.chatSearchQuery.collectAsStateWithLifecycle()
-    val chatPeopleSearchResults by viewModel.chatPeopleSearchResults.collectAsStateWithLifecycle()
     val selectedChatFilter by viewModel.selectedChatFilter.collectAsStateWithLifecycle()
     val contactSearchQuery by viewModel.contactSearchQuery.collectAsStateWithLifecycle()
     val selectedContactFilter by viewModel.selectedContactFilter.collectAsStateWithLifecycle()
-    val supabaseSearchResults by viewModel.supabaseSearchResults.collectAsStateWithLifecycle()
 
+    val needsUsernameSetup by viewModel.needsUsernameSetup.collectAsStateWithLifecycle()
+    val usernameSetupError by viewModel.usernameSetupError.collectAsStateWithLifecycle()
+    val exactUserSearchState by viewModel.exactUserSearchState.collectAsStateWithLifecycle()
+    val isStartingExactChat by viewModel.isStartingExactChat.collectAsStateWithLifecycle()
+    val onlineUserIds by viewModel.onlineUserIds.collectAsStateWithLifecycle()
+    val typingByRoom by viewModel.typingByRoom.collectAsStateWithLifecycle()
+    val blockedUserIds by viewModel.blockedUserIds.collectAsStateWithLifecycle()
+    val editedMessageIds by viewModel.editedMessageIds.collectAsStateWithLifecycle()
 
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val activeMessages by viewModel.activeConversationMessages.collectAsStateWithLifecycle()
@@ -154,6 +193,15 @@ fun VibeChatRootApp() {
     var activeStatusGroup by remember { mutableStateOf<GroupedStatusUser?>(null) }
     var showSplashScreen by rememberSaveable { mutableStateOf(true) }
 
+    LaunchedEffect(pendingOAuthUri) {
+        val uri = pendingOAuthUri ?: return@LaunchedEffect
+        showSplashScreen = false
+        onConsumeOAuthUri()
+        viewModel.handleGoogleOAuthCallback(uri) {
+            overlayRoute = OverlayRoute.NONE
+        }
+    }
+
     val totalUnreadChats = conversations.sumOf { it.unreadCount }
     val unviewedStatusCount = groupedStatuses.count { it.hasUnviewed }
 
@@ -165,6 +213,8 @@ fun VibeChatRootApp() {
             if (!session.isLoggedIn) {
                 AuthFlowScreen(
                     isLoading = isAuthLoading,
+                    rememberedLogin = session.rememberedLogin,
+                    onSaveRememberedLogin = viewModel::setRememberedLogin,
                     onSignInPassword = { email, password ->
                         viewModel.signInWithPassword(email, password) {
                             overlayRoute = OverlayRoute.NONE
@@ -204,22 +254,35 @@ fun VibeChatRootApp() {
                         val myCanonical = remember(session.userId, session.email) {
                             com.example.data.remote.SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email)
                         }
-                        val otherContact = remember(activeConversation, allContacts, session.userId, session.email, myCanonical) {
+                        val otherId = remember(activeConversation, session.userId, session.email, myCanonical) {
                             if (activeConversation == null || activeConversation?.isGroup == true) null
                             else {
-                                val otherId = activeConversation?.participantIds()?.firstOrNull { 
-                                    it != session.userId && 
-                                    !it.equals(session.email, ignoreCase = true) &&
-                                    !it.equals(myCanonical, ignoreCase = true)
-                                }
-                                allContacts.firstOrNull { 
-                                    it.id == otherId || 
-                                    it.email.equals(otherId, ignoreCase = true) || 
-                                    it.displayName.equals(activeConversation?.name, ignoreCase = true) 
+                                activeConversation?.participantIds()?.firstOrNull {
+                                    it != session.userId &&
+                                        !it.equals(session.email, ignoreCase = true) &&
+                                        !it.equals(myCanonical, ignoreCase = true)
                                 }
                             }
                         }
-                        val isContactBlocked = otherContact?.isBlocked == true
+                        val otherContact = remember(activeConversation, allContacts, otherId) {
+                            if (activeConversation == null || activeConversation?.isGroup == true) null
+                            else {
+                                allContacts.firstOrNull {
+                                    it.id == otherId ||
+                                        it.email.equals(otherId, ignoreCase = true) ||
+                                        it.displayName.equals(activeConversation?.name, ignoreCase = true)
+                                }
+                            }
+                        }
+                        val resolvedPeerId = otherContact?.id ?: otherId
+                        val isContactBlocked = otherContact?.isBlocked == true ||
+                            (resolvedPeerId != null && blockedUserIds.contains(resolvedPeerId)) ||
+                            (otherId != null && blockedUserIds.contains(otherId))
+                        val isPeerOnline = (resolvedPeerId != null && onlineUserIds.contains(resolvedPeerId)) ||
+                            (otherId != null && onlineUserIds.contains(otherId))
+                        val roomId = activeConversation?.id
+                        val isPeerTyping = roomId != null &&
+                            (typingByRoom[roomId]?.any { it != session.userId && it != myCanonical } == true)
 
                         ChatDetailScreen(
                             conversation = activeConversation,
@@ -235,8 +298,11 @@ fun VibeChatRootApp() {
                             translateState = translateState,
                             addWordState = addWordState,
                             isContactBlocked = isContactBlocked,
+                            isPeerOnline = isPeerOnline,
+                            isPeerTyping = isPeerTyping,
+                            editedMessageIds = editedMessageIds,
                             onToggleBlockContact = {
-                                val targetId = otherContact?.id ?: activeConversation?.participantIds()?.firstOrNull { it != session.userId }
+                                val targetId = resolvedPeerId
                                 if (targetId != null) {
                                     viewModel.toggleBlockContact(targetId)
                                 }
@@ -259,7 +325,17 @@ fun VibeChatRootApp() {
                                 viewModel.toggleReaction(msgId, emoji)
                             },
                             onToggleStar = { viewModel.toggleStarMessage(it) },
-                            onDeleteMessage = { viewModel.deleteMessage(it) },
+                            onDeleteMessage = { viewModel.deleteMessageForMe(it) },
+                            onDeleteForMe = { viewModel.deleteMessageForMe(it) },
+                            onDeleteForEveryone = { viewModel.deleteMessageForEveryone(it) },
+                            onEditMessage = { msgId, newBody -> viewModel.editMessage(msgId, newBody) },
+                            onClearChat = {
+                                activeConversation?.id?.let { convId ->
+                                    viewModel.deleteConversation(convId)
+                                    overlayRoute = OverlayRoute.NONE
+                                }
+                            },
+                            onTypingChanged = viewModel::onTypingChanged,
                             onMessageInputChanged = viewModel::onMessageInputChanged,
                             onAddWordToDictionary = viewModel::addWordToDictionary,
                             onRewriteText = { text, tone, onApplied ->
@@ -275,14 +351,19 @@ fun VibeChatRootApp() {
                     }
 
                     OverlayRoute.CONVERSATION_INFO -> {
-                        val otherContact = remember(activeConversation, allContacts, session.userId) {
+                        val infoOtherId = remember(activeConversation, session.userId) {
+                            if (activeConversation == null || activeConversation?.isGroup == true) null
+                            else activeConversation?.participantIds()?.firstOrNull { it != session.userId }
+                        }
+                        val otherContact = remember(activeConversation, allContacts, infoOtherId) {
                             if (activeConversation == null || activeConversation?.isGroup == true) null
                             else {
-                                val otherId = activeConversation?.participantIds()?.firstOrNull { it != session.userId }
-                                allContacts.firstOrNull { it.id == otherId || it.displayName.equals(activeConversation?.name, ignoreCase = true) }
+                                allContacts.firstOrNull { it.id == infoOtherId || it.displayName.equals(activeConversation?.name, ignoreCase = true) }
                             }
                         }
-                        val isContactBlocked = otherContact?.isBlocked == true
+                        val isContactBlocked = otherContact?.isBlocked == true ||
+                            (otherContact?.id != null && blockedUserIds.contains(otherContact.id)) ||
+                            (infoOtherId != null && blockedUserIds.contains(infoOtherId))
 
                         ConversationInfoScreen(
                             conversation = activeConversation,
@@ -351,6 +432,31 @@ fun VibeChatRootApp() {
                         }
                     }
 
+                    OverlayRoute.CHANGE_EMAIL -> {
+                        ChangeEmailScreen(
+                            currentEmail = session.email,
+                            isLoading = isAuthLoading,
+                            onSendCode = { newEmail, onSent ->
+                                viewModel.requestEmailChangeCode(newEmail, onSent)
+                            },
+                            onUpdateEmail = { newEmail, code, onSuccess ->
+                                viewModel.verifyAndChangeEmail(newEmail, code, onSuccess)
+                            },
+                            onBack = { overlayRoute = OverlayRoute.NONE }
+                        )
+                    }
+
+                    OverlayRoute.CHANGE_PASSWORD -> {
+                        ChangePasswordScreen(
+                            accountEmail = session.email,
+                            isLoading = isAuthLoading,
+                            onUpdatePassword = { current, newPass, confirm, onSuccess ->
+                                viewModel.changeAccountPassword(current, newPass, confirm, onSuccess)
+                            },
+                            onBack = { overlayRoute = OverlayRoute.NONE }
+                        )
+                    }
+
                     OverlayRoute.NONE -> {
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val isWideScreen = maxWidth >= 640.dp
@@ -360,7 +466,8 @@ fun VibeChatRootApp() {
                                 bottomBar = {
                                     if (!isWideScreen) {
                                         NavigationBar(
-                                            tonalElevation = 4.dp
+                                            containerColor = MaterialTheme.colorScheme.surface,
+                                            tonalElevation = 0.dp
                                         ) {
                                             MainTab.entries.forEach { tab ->
                                                 val isSelected = selectedTab == tab
@@ -447,21 +554,24 @@ fun VibeChatRootApp() {
                                                     conversations = conversations,
                                                     searchQuery = chatSearchQuery,
                                                     selectedFilter = selectedChatFilter,
-                                                    peopleSearchResults = chatPeopleSearchResults,
                                                     allContacts = allContacts,
                                                     currentUserId = session.userId,
                                                     currentEmail = session.email,
                                                     currentCanonicalId = myCanonical,
+                                                    exactUserSearchState = exactUserSearchState,
+                                                    isStartingExactChat = isStartingExactChat,
+                                                    onlineUserIds = onlineUserIds,
+                                                    onSearchExactUser = viewModel::searchExactUserByUsername,
+                                                    onStartChatByExactUsername = { username ->
+                                                        viewModel.startChatByExactUsername(username) {
+                                                            overlayRoute = OverlayRoute.CHAT_DETAIL
+                                                        }
+                                                    },
                                                     onSearchQueryChange = viewModel::setChatSearchQuery,
                                                     onFilterChange = viewModel::setChatFilter,
                                                     onOpenConversation = { convId ->
                                                         viewModel.openConversation(convId)
                                                         overlayRoute = OverlayRoute.CHAT_DETAIL
-                                                    },
-                                                    onStartChatWithContact = { contact ->
-                                                        viewModel.openDirectChatWithContact(contact) {
-                                                            overlayRoute = OverlayRoute.CHAT_DETAIL
-                                                        }
                                                     },
                                                     onCreateGroupClick = {
                                                         overlayRoute = OverlayRoute.CREATE_GROUP
@@ -502,7 +612,15 @@ fun VibeChatRootApp() {
                                                     contacts = filteredContacts,
                                                     searchQuery = contactSearchQuery,
                                                     selectedFilter = selectedContactFilter,
-                                                    supabaseResults = supabaseSearchResults,
+                                                    exactUserSearchState = exactUserSearchState,
+                                                    isStartingExactChat = isStartingExactChat,
+                                                    onlineUserIds = onlineUserIds,
+                                                    onSearchExactUser = viewModel::searchExactUserByUsername,
+                                                    onStartChatByExactUsername = { username ->
+                                                        viewModel.startChatByExactUsername(username) {
+                                                            overlayRoute = OverlayRoute.CHAT_DETAIL
+                                                        }
+                                                    },
                                                     currentUserDisplayName = session.displayName,
                                                     currentUserUsername = session.username,
                                                     onOpenSelfChat = {
@@ -517,7 +635,6 @@ fun VibeChatRootApp() {
                                                             overlayRoute = OverlayRoute.CHAT_DETAIL
                                                         }
                                                     },
-                                                    onAddSupabaseContact = viewModel::addContactFromSupabase,
                                                     onToggleFavorite = viewModel::toggleFavoriteContact,
                                                     onToggleBlock = viewModel::toggleBlockContact,
                                                     onAddContact = viewModel::addNewContact
@@ -540,6 +657,8 @@ fun VibeChatRootApp() {
                                                     onSetNotifications = viewModel::setNotificationsEnabled,
                                                     onSetVibration = viewModel::setVibrationEnabled,
                                                     onSyncSupabase = viewModel::syncWithSupabaseCloud,
+                                                    onOpenChangeEmail = { overlayRoute = OverlayRoute.CHANGE_EMAIL },
+                                                    onOpenChangePassword = { overlayRoute = OverlayRoute.CHANGE_PASSWORD },
                                                     onSignOut = viewModel::signOut
                                                 )
                                             }
@@ -549,6 +668,13 @@ fun VibeChatRootApp() {
                             }
                         }
                     }
+                }
+                if (needsUsernameSetup) {
+                    SetUsernameRequiredDialog(
+                        isLoading = isAuthLoading,
+                        errorMessage = usernameSetupError,
+                        onSubmitUsername = viewModel::submitRequiredUsername
+                    )
                 }
             }
 

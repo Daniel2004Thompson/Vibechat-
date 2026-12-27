@@ -132,6 +132,35 @@ class VibeChatViewModel(
     private val _isSyncingCloud = MutableStateFlow(false)
     val isSyncingCloud: StateFlow<Boolean> = _isSyncingCloud.asStateFlow()
 
+    // --- Supabase Chat Exact Contract States ---
+    private val realtimeClient = com.example.data.remote.SupabaseRealtimeClient()
+    val onlineUserIds: StateFlow<Set<String>> = realtimeClient.onlineUserIds
+    val typingByRoom: StateFlow<Map<String, Set<String>>> = realtimeClient.typingByRoom
+
+    private val _needsUsernameSetup = MutableStateFlow(false)
+    val needsUsernameSetup: StateFlow<Boolean> = _needsUsernameSetup.asStateFlow()
+
+    private val _usernameSetupError = MutableStateFlow<String?>(null)
+    val usernameSetupError: StateFlow<String?> = _usernameSetupError.asStateFlow()
+
+    private val _exactUserSearchState = MutableStateFlow<com.example.ui.components.ExactUserSearchState>(
+        com.example.ui.components.ExactUserSearchState.Idle
+    )
+    val exactUserSearchState: StateFlow<com.example.ui.components.ExactUserSearchState> = _exactUserSearchState.asStateFlow()
+
+    private val _isStartingExactChat = MutableStateFlow(false)
+    val isStartingExactChat: StateFlow<Boolean> = _isStartingExactChat.asStateFlow()
+
+    private val _blockedUserIds = MutableStateFlow<Set<String>>(emptySet())
+    val blockedUserIds: StateFlow<Set<String>> = _blockedUserIds.asStateFlow()
+
+    private val _editedMessageIds = MutableStateFlow<Set<String>>(emptySet())
+    val editedMessageIds: StateFlow<Set<String>> = _editedMessageIds.asStateFlow()
+
+    private val hiddenMessageIds = mutableSetOf<String>()
+    private var typingIdleJob: Job? = null
+    private var realtimeEventsJob: Job? = null
+
     private var messagesJob: Job? = null
     private var conversationJob: Job? = null
 
@@ -157,7 +186,10 @@ class VibeChatViewModel(
 
             if (!isUserParticipant) return@filter false
 
-            // Direct conversations must NOT be shown unless it's a self-chat OR the other user has been searched and added to contacts!
+            // Rule 6: Hide chats that have no visible messages
+            if (conv.lastMessageText.isBlank()) return@filter false
+
+            // Direct conversations must NOT be shown unless it's a self-chat OR the other user has been searched/chatted!
             if (!conv.isGroup) {
                 val isSelfChat = conv.id.startsWith("conv_self_") ||
                     conv.name.endsWith("(You)") ||
@@ -306,10 +338,137 @@ class VibeChatViewModel(
                     avatarColor = prefs.avatarColor
                 )
                 repository.syncWithSupabase(prefs.userId, prefs.email)
+                initializeSupabaseChatSession(prefs.userId, prefs.username, prefs.accessToken)
             } else {
                 repository.purgeAllMockData()
             }
         }
+        observeRealtimeEvents()
+    }
+
+    private fun observeRealtimeEvents() {
+        realtimeEventsJob?.cancel()
+        realtimeEventsJob = viewModelScope.launch {
+            realtimeClient.incomingEvents.collect { event ->
+                val session = sessionState.value
+                when (event) {
+                    is com.example.data.remote.RealtimeMessageEvent.Insert -> {
+                        val dto = event.message
+                        if (hiddenMessageIds.contains(dto.id)) return@collect
+                        if (dto.isEdited) {
+                            _editedMessageIds.value = _editedMessageIds.value + dto.id
+                        }
+                        repository.upsertRemoteChatMessage(
+                            dto = dto,
+                            currentUserId = session.userId,
+                            currentUserName = session.displayName.ifBlank { "You" },
+                            currentUserColor = session.avatarColor
+                        )
+                        if (dto.senderId != session.userId && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                            val isViewingRoom = _activeConversationId.value == dto.roomId
+                            com.example.data.remote.SupabaseChatService.markChat(dto.roomId, read = isViewingRoom)
+                        }
+                    }
+                    is com.example.data.remote.RealtimeMessageEvent.Update -> {
+                        val dto = event.message
+                        if (hiddenMessageIds.contains(dto.id)) return@collect
+                        if (dto.isEdited) {
+                            _editedMessageIds.value = _editedMessageIds.value + dto.id
+                        }
+                        repository.upsertRemoteChatMessage(
+                            dto = dto,
+                            currentUserId = session.userId,
+                            currentUserName = session.displayName.ifBlank { "You" },
+                            currentUserColor = session.avatarColor
+                        )
+                    }
+                    is com.example.data.remote.RealtimeMessageEvent.Delete -> {
+                        repository.removeHiddenMessageLocally(event.messageId)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun initializeSupabaseChatSession(userId: String, localUsername: String, accessToken: String?) {
+        if (userId.isBlank() || accessToken.isNullOrBlank()) return
+        viewModelScope.launch {
+            // Check chat_profiles to verify username is set
+            val profileRes = com.example.data.remote.SupabaseChatService.fetchMyProfile(userId)
+            val remoteUsername = profileRes.getOrNull()?.username?.trim().orEmpty()
+            if (profileRes.isSuccess) {
+                if (remoteUsername.isBlank()) {
+                    _needsUsernameSetup.value = true
+                } else {
+                    _needsUsernameSetup.value = false
+                    if (remoteUsername != localUsername) {
+                        val s = sessionState.value
+                        prefsRepository.updateProfileDetails(
+                            displayName = s.displayName,
+                            username = remoteUsername,
+                            bio = s.bio,
+                            statusText = s.statusText,
+                            avatarColor = s.avatarColor,
+                            avatarUri = s.avatarUri
+                        )
+                    }
+                }
+            } else if (localUsername.isBlank()) {
+                _needsUsernameSetup.value = true
+            }
+
+            // Load hidden messages and blocked users
+            com.example.data.remote.SupabaseChatService.fetchHiddenMessageIds().onSuccess { hidden ->
+                hiddenMessageIds.clear()
+                hiddenMessageIds.addAll(hidden)
+            }
+            com.example.data.remote.SupabaseChatService.fetchBlockedUserIds().onSuccess { blocked ->
+                _blockedUserIds.value = blocked
+            }
+
+            // Sync only visible rooms (rooms with >= 1 visible message)
+            repository.syncChatRoomsFromSupabase(userId)
+
+            // Connect Supabase Realtime + Presence
+            realtimeClient.connect(userId, remoteUsername.ifBlank { localUsername })
+        }
+    }
+
+    fun submitRequiredUsername(rawUsername: String) {
+        val clean = rawUsername.trim().removePrefix("@").lowercase()
+        if (clean.length < 3) {
+            _usernameSetupError.value = "Username must be at least 3 characters."
+            return
+        }
+        viewModelScope.launch {
+            _isAuthLoading.value = true
+            _usernameSetupError.value = null
+            val res = com.example.data.remote.SupabaseChatService.setUsername(clean)
+            _isAuthLoading.value = false
+            res.onSuccess { savedHandle ->
+                val s = sessionState.value
+                prefsRepository.updateProfileDetails(
+                    displayName = s.displayName.ifBlank { savedHandle },
+                    username = savedHandle,
+                    bio = s.bio,
+                    statusText = s.statusText,
+                    avatarColor = s.avatarColor,
+                    avatarUri = s.avatarUri
+                )
+                _needsUsernameSetup.value = false
+                realtimeClient.connect(s.userId, savedHandle)
+                showBanner("Username set to @$savedHandle")
+            }.onFailure { err ->
+                _usernameSetupError.value = err.localizedMessage ?: "Could not save username. Please try another."
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        typingIdleJob?.cancel()
+        realtimeEventsJob?.cancel()
+        realtimeClient.disconnect()
     }
 
     fun saveHardwareVaultConfig(
@@ -373,6 +532,7 @@ class VibeChatViewModel(
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken
                 )
+                initializeSupabaseChatSession(data.userId, data.username, data.accessToken)
                 showBanner(data.statusMessage)
                 onSuccess()
             }.onFailure { err ->
@@ -449,6 +609,7 @@ class VibeChatViewModel(
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken
                 )
+                initializeSupabaseChatSession(data.userId, data.username, data.accessToken)
                 showBanner(data.statusMessage)
                 onSuccess()
             }.onFailure { err ->
@@ -529,6 +690,7 @@ class VibeChatViewModel(
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken
                 )
+                initializeSupabaseChatSession(data.userId, data.username, data.accessToken)
                 showBanner(data.statusMessage)
                 onSuccess()
             }.onFailure { err ->
@@ -542,7 +704,7 @@ class VibeChatViewModel(
         otpCode: String,
         displayName: String = "",
         username: String = "",
-        avatarColor: String = "#10B981",
+        avatarColor: String = "#0066E6",
         onSuccess: () -> Unit
     ) {
         if (otpCode.trim().length < 6) {
@@ -564,6 +726,7 @@ class VibeChatViewModel(
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken
                 )
+                initializeSupabaseChatSession(data.userId, data.username, data.accessToken)
                 showBanner(data.statusMessage)
                 onSuccess()
             }.onFailure { err ->
@@ -589,6 +752,12 @@ class VibeChatViewModel(
             )
             _isAuthLoading.value = false
             res.onSuccess { data ->
+                com.example.util.GoogleAuthManager.rememberDeviceGoogleAccount(
+                    appContext,
+                    data.email,
+                    data.displayName,
+                    data.avatarUri
+                )
                 prefsRepository.saveSession(
                     userId = data.userId,
                     email = data.email,
@@ -600,6 +769,7 @@ class VibeChatViewModel(
                     refreshToken = data.refreshToken,
                     avatarUri = data.avatarUri
                 )
+                initializeSupabaseChatSession(data.userId, data.username, data.accessToken)
                 showBanner(data.statusMessage)
                 onSuccess()
             }.onFailure { err ->
@@ -608,8 +778,139 @@ class VibeChatViewModel(
         }
     }
 
+    fun handleGoogleOAuthCallback(
+        uri: android.net.Uri,
+        onSuccess: () -> Unit
+    ) {
+        val parsed = com.example.util.GoogleAuthManager.parseOAuthCallbackUri(uri) ?: return
+        when (parsed) {
+            is com.example.util.OAuthCallbackResult.Error -> {
+                showBanner(parsed.message)
+            }
+            is com.example.util.OAuthCallbackResult.Tokens -> {
+                viewModelScope.launch {
+                    _isAuthLoading.value = true
+                    val res = repository.signInWithSupabaseOAuthTokens(
+                        accessToken = parsed.accessToken,
+                        refreshToken = parsed.refreshToken
+                    )
+                    _isAuthLoading.value = false
+                    res.onSuccess { data ->
+                        com.example.util.GoogleAuthManager.rememberDeviceGoogleAccount(
+                            appContext,
+                            data.email,
+                            data.displayName,
+                            data.avatarUri
+                        )
+                        prefsRepository.saveSession(
+                            userId = data.userId,
+                            email = data.email,
+                            displayName = data.displayName,
+                            username = data.username,
+                            bio = data.bio,
+                            avatarColor = data.avatarColor,
+                            accessToken = data.accessToken,
+                            refreshToken = data.refreshToken,
+                            avatarUri = data.avatarUri
+                        )
+                        initializeSupabaseChatSession(data.userId, data.username, data.accessToken)
+                        showBanner(data.statusMessage)
+                        onSuccess()
+                    }.onFailure { err ->
+                        showBanner(err.localizedMessage ?: "Google Sign-In failed")
+                    }
+                }
+            }
+        }
+    }
+
+    fun setRememberedLogin(login: String) {
+        viewModelScope.launch {
+            prefsRepository.setRememberedLogin(login)
+        }
+    }
+
+    fun requestEmailChangeCode(newEmail: String, onSent: () -> Unit = {}) {
+        val clean = newEmail.trim().lowercase()
+        if (clean.isBlank() || !clean.contains("@")) {
+            showBanner("Please enter a valid new email address")
+            return
+        }
+        viewModelScope.launch {
+            _isAuthLoading.value = true
+            val res = repository.requestEmailChangeOtp(clean)
+            _isAuthLoading.value = false
+            res.onSuccess { msg ->
+                showBanner(msg)
+                onSent()
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Failed to send verification code")
+            }
+        }
+    }
+
+    fun verifyAndChangeEmail(newEmail: String, code: String, onSuccess: () -> Unit) {
+        val cleanEmail = newEmail.trim().lowercase()
+        val cleanCode = code.trim()
+        if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
+            showBanner("Please enter a valid new email address")
+            return
+        }
+        if (cleanCode.length < 6) {
+            showBanner("Please enter the 6-digit verification code")
+            return
+        }
+        val uid = sessionState.value.userId
+        viewModelScope.launch {
+            _isAuthLoading.value = true
+            val res = repository.verifyEmailChangeOtp(uid, cleanEmail, cleanCode)
+            _isAuthLoading.value = false
+            res.onSuccess { msg ->
+                prefsRepository.updateEmail(cleanEmail)
+                showBanner(msg)
+                onSuccess()
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Invalid or expired verification code")
+            }
+        }
+    }
+
+    fun changeAccountPassword(
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onSuccess: () -> Unit
+    ) {
+        if (newPassword.trim().length < 6) {
+            showBanner("New password must be at least 6 characters")
+            return
+        }
+        if (newPassword != confirmPassword) {
+            showBanner("New passwords do not match")
+            return
+        }
+        val email = sessionState.value.email
+        viewModelScope.launch {
+            _isAuthLoading.value = true
+            val res = repository.changeAccountPassword(email, currentPassword, newPassword)
+            _isAuthLoading.value = false
+            res.onSuccess { msg ->
+                showBanner(msg)
+                onSuccess()
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Failed to update password")
+            }
+        }
+    }
+
     fun signOut(context: Context? = null) {
         viewModelScope.launch {
+            realtimeClient.disconnect()
+            _needsUsernameSetup.value = false
+            _usernameSetupError.value = null
+            _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
+            _blockedUserIds.value = emptySet()
+            hiddenMessageIds.clear()
             SupabaseClientManager.currentAccessToken = null
             prefsRepository.clearSession()
             if (context != null) {
@@ -638,39 +939,88 @@ class VibeChatViewModel(
 
     // --- Conversation & Message Actions ---
 
+    /**
+     * Local filter only — NEVER lists or suggests users as the user types.
+     */
     fun setChatSearchQuery(query: String) {
         _chatSearchQuery.value = query
         searchChatPeopleJob?.cancel()
-        val clean = query.trim().removePrefix("@")
-        if (clean.isNotBlank()) {
-            searchChatPeopleJob = viewModelScope.launch {
-                delay(120L)
-                val results = repository.searchSupabaseByUsername(clean)
-                val currentUid = sessionState.value.userId
-                _chatPeopleSearchResults.value = results.filter { it.id != currentUid }
-            }
-        } else {
-            _chatPeopleSearchResults.value = emptyList()
-        }
+        _chatPeopleSearchResults.value = emptyList()
     }
 
     fun setChatFilter(filter: ChatFilterType) {
         _selectedChatFilter.value = filter
     }
 
+    /**
+     * Local filter only — NEVER lists or suggests users as the user types.
+     */
     fun setContactSearchQuery(query: String) {
         _contactSearchQuery.value = query
         searchSupabaseJob?.cancel()
-        val clean = query.trim().removePrefix("@")
-        if (clean.isNotBlank()) {
-            searchSupabaseJob = viewModelScope.launch {
-                delay(120L)
-                val results = repository.searchSupabaseByUsername(clean)
-                val currentUid = sessionState.value.userId
-                _supabaseSearchResults.value = results.filter { it.id != currentUid }
+        _supabaseSearchResults.value = emptyList()
+    }
+
+    /**
+     * Rule 2: Find people ONLY when the user types a full username and taps Search.
+     * Calls RPC search_user(p_username).
+     */
+    fun searchExactUserByUsername(rawUsername: String) {
+        val clean = rawUsername.trim().removePrefix("@")
+        if (clean.isBlank()) {
+            _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
+            return
+        }
+        viewModelScope.launch {
+            _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Loading
+            val res = com.example.data.remote.SupabaseChatService.searchUserExact(clean)
+            res.onSuccess { user ->
+                _exactUserSearchState.value = if (user != null) {
+                    com.example.ui.components.ExactUserSearchState.Found(user)
+                } else {
+                    com.example.ui.components.ExactUserSearchState.NotFound(clean)
+                }
+            }.onFailure { err ->
+                _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Error(
+                    err.localizedMessage ?: "User search failed"
+                )
             }
-        } else {
-            _supabaseSearchResults.value = emptyList()
+        }
+    }
+
+    fun clearExactUserSearch() {
+        _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
+    }
+
+    /**
+     * Rule 2: Start chat ONLY after exact search using start_chat_by_username(p_username).
+     */
+    fun startChatByExactUsername(
+        username: String,
+        onRoomReady: (String) -> Unit
+    ) {
+        val clean = username.trim().removePrefix("@")
+        if (clean.isBlank()) return
+        val foundUser = (_exactUserSearchState.value as? com.example.ui.components.ExactUserSearchState.Found)?.user
+        viewModelScope.launch {
+            _isStartingExactChat.value = true
+            val res = com.example.data.remote.SupabaseChatService.startChatByUsername(clean)
+            _isStartingExactChat.value = false
+            res.onSuccess { roomId ->
+                val currentUid = sessionState.value.userId
+                repository.ensureRoomPlaceholder(
+                    roomId = roomId,
+                    currentUserId = currentUid,
+                    peerId = foundUser?.id.orEmpty(),
+                    peerUsername = foundUser?.username ?: clean,
+                    peerDisplayName = foundUser?.displayName ?: "@$clean",
+                    peerAvatarUrl = foundUser?.avatarUrl
+                )
+                openConversation(roomId)
+                onRoomReady(roomId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not start chat with @$clean")
+            }
         }
     }
 
@@ -695,9 +1045,24 @@ class VibeChatViewModel(
         messagesJob?.cancel()
         conversationJob?.cancel()
 
+        // Presence: announce active room & not typing yet
+        realtimeClient.trackPresence(conversationId, isTyping = false)
+
         viewModelScope.launch {
             repository.markConversationRead(conversationId, sessionState.value.userId)
-            repository.syncConversationMessagesFromSupabase(conversationId)
+            if (!SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                // Rule 5: Ticks via mark_chat(p_room, p_read)
+                com.example.data.remote.SupabaseChatService.markChat(conversationId, read = true)
+                val syncRes = repository.syncChatMessagesForRoom(conversationId, sessionState.value.userId)
+                syncRes.onSuccess { rows ->
+                    val edited = rows.filter { it.isEdited }.map { it.id }.toSet()
+                    if (edited.isNotEmpty()) {
+                        _editedMessageIds.value = _editedMessageIds.value + edited
+                    }
+                }
+            } else {
+                repository.syncConversationMessagesFromSupabase(conversationId)
+            }
         }
 
         conversationJob = viewModelScope.launch {
@@ -708,19 +1073,33 @@ class VibeChatViewModel(
 
         messagesJob = viewModelScope.launch {
             repository.observeMessages(conversationId).collect { list ->
-                _activeConversationMessages.value = list
+                _activeConversationMessages.value = list.filterNot { hiddenMessageIds.contains(it.id) }
                 loadSmartReplies(list, sessionState.value.userId)
             }
         }
     }
 
     fun closeActiveConversation() {
+        typingIdleJob?.cancel()
+        realtimeClient.trackPresence(roomId = null, isTyping = false)
         _activeConversationId.value = null
         _replyingToMessage.value = null
         clearSpellCheck()
         dismissSmartReplies()
         clearTranslation()
         resetRewriteState()
+    }
+
+    fun onTypingChanged(isTyping: Boolean) {
+        val roomId = _activeConversationId.value ?: return
+        typingIdleJob?.cancel()
+        realtimeClient.trackPresence(roomId, isTyping = isTyping)
+        if (isTyping) {
+            typingIdleJob = viewModelScope.launch {
+                delay(2_200L)
+                realtimeClient.trackPresence(roomId, isTyping = false)
+            }
+        }
     }
 
     fun setReplyingToMessage(message: MessageEntity?) {
@@ -756,18 +1135,43 @@ class VibeChatViewModel(
         val senderName = session.displayName.ifBlank { "You" }
         val replyTarget = _replyingToMessage.value
         _replyingToMessage.value = null
+        onTypingChanged(false)
 
         viewModelScope.launch {
-            repository.sendMessage(
-                conversationId = convId,
-                senderId = senderId,
-                senderName = senderName,
-                senderAvatarColor = session.avatarColor,
-                content = cleanText,
-                messageType = messageType,
-                mediaUri = mediaUri,
-                replyToMessage = replyTarget
-            )
+            val isSelfChat = convId.startsWith("conv_self_")
+            if (messageType == "TEXT" && !isSelfChat && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                // Rule 3: Insert ONLY room_id, body, and reply_to into chat_messages
+                val remoteRes = com.example.data.remote.SupabaseChatService.sendMessage(
+                    roomId = convId,
+                    messageBody = cleanText,
+                    replyTo = replyTarget?.id
+                )
+                remoteRes.onSuccess { createdRow ->
+                    if (createdRow != null) {
+                        repository.upsertRemoteChatMessage(
+                            dto = createdRow,
+                            currentUserId = senderId,
+                            currentUserName = senderName,
+                            currentUserColor = session.avatarColor
+                        )
+                    } else {
+                        repository.syncChatMessagesForRoom(convId, senderId)
+                    }
+                }.onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Failed to send message")
+                }
+            } else {
+                repository.sendMessage(
+                    conversationId = convId,
+                    senderId = senderId,
+                    senderName = senderName,
+                    senderAvatarColor = session.avatarColor,
+                    content = cleanText,
+                    messageType = messageType,
+                    mediaUri = mediaUri,
+                    replyToMessage = replyTarget
+                )
+            }
         }
     }
 
@@ -828,9 +1232,70 @@ class VibeChatViewModel(
     }
 
     fun deleteMessage(messageId: String) {
+        deleteMessageForMe(messageId)
+    }
+
+    /**
+     * Rule 4: Delete for me -> insert message_id into chat_hidden.
+     */
+    fun deleteMessageForMe(messageId: String) {
         viewModelScope.launch {
-            repository.deleteMessage(messageId)
-            showBanner("Message deleted")
+            hiddenMessageIds.add(messageId)
+            if (!SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                val res = com.example.data.remote.SupabaseChatService.deleteForMe(messageId)
+                res.onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Could not hide message on server")
+                }
+            }
+            repository.removeHiddenMessageLocally(messageId)
+            showBanner("Message deleted for you")
+        }
+    }
+
+    /**
+     * Rule 4: Delete for everyone -> RPC delete_for_everyone(p_id).
+     */
+    fun deleteMessageForEveryone(messageId: String) {
+        viewModelScope.launch {
+            if (!SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                val res = com.example.data.remote.SupabaseChatService.deleteForEveryone(messageId)
+                res.onSuccess {
+                    repository.markMessageDeletedForEveryoneLocally(messageId)
+                    showBanner("Message deleted for everyone")
+                }.onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Could not delete message for everyone")
+                }
+            } else {
+                repository.markMessageDeletedForEveryoneLocally(messageId)
+                showBanner("Message deleted for everyone")
+            }
+        }
+    }
+
+    /**
+     * Rule 4: Edit message -> RPC edit_message(p_id, p_body).
+     */
+    fun editMessage(messageId: String, newBody: String) {
+        val clean = newBody.trim()
+        if (clean.isBlank()) {
+            showBanner("Edited message cannot be empty")
+            return
+        }
+        viewModelScope.launch {
+            if (!SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                val res = com.example.data.remote.SupabaseChatService.editMessage(messageId, clean)
+                res.onSuccess {
+                    _editedMessageIds.value = _editedMessageIds.value + messageId
+                    repository.updateMessageBodyLocally(messageId, clean)
+                    showBanner("Message edited")
+                }.onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Could not edit message")
+                }
+            } else {
+                _editedMessageIds.value = _editedMessageIds.value + messageId
+                repository.updateMessageBodyLocally(messageId, clean)
+                showBanner("Message edited")
+            }
         }
     }
 
@@ -846,13 +1311,23 @@ class VibeChatViewModel(
         }
     }
 
+    /**
+     * Rule 4: Delete or clear chat -> RPC clear_chat(p_room).
+     * Rule 6: Cleared chat has no visible messages, so it disappears from the chat list.
+     */
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
-            repository.deleteConversation(conversationId)
-            if (_activeConversationId.value == conversationId) {
-                _activeConversationId.value = null
+            if (!SupabaseClientManager.currentAccessToken.isNullOrBlank() && !conversationId.startsWith("conv_self_")) {
+                val res = com.example.data.remote.SupabaseChatService.clearChat(conversationId)
+                res.onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Could not clear chat on server")
+                }
             }
-            showBanner("Conversation deleted")
+            repository.clearRoomLocally(conversationId)
+            if (_activeConversationId.value == conversationId) {
+                closeActiveConversation()
+            }
+            showBanner("Chat cleared")
         }
     }
 
@@ -1021,8 +1496,26 @@ class VibeChatViewModel(
 
     fun toggleBlockContact(userId: String) {
         viewModelScope.launch {
-            val blocked = repository.toggleBlockContact(userId)
-            showBanner(if (blocked) "Contact blocked" else "Contact unblocked")
+            val currentlyBlocked = _blockedUserIds.value.contains(userId)
+            val remoteResult = if (currentlyBlocked) {
+                com.example.data.remote.SupabaseChatService.unblockUser(userId)
+            } else {
+                com.example.data.remote.SupabaseChatService.blockUser(userId)
+            }
+
+            if (remoteResult.isFailure && !com.example.data.remote.SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                showBanner(remoteResult.exceptionOrNull()?.localizedMessage ?: "Could not update block status")
+                return@launch
+            }
+
+            val updatedSet = if (currentlyBlocked) {
+                _blockedUserIds.value - userId
+            } else {
+                _blockedUserIds.value + userId
+            }
+            _blockedUserIds.value = updatedSet
+            repository.toggleBlockContact(userId)
+            showBanner(if (!currentlyBlocked) "User blocked" else "User unblocked")
         }
     }
 

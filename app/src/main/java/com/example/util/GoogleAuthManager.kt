@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.util.Base64
 import android.util.Log
 import android.util.Patterns
+import org.json.JSONObject
+import java.net.URLDecoder
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -39,6 +43,28 @@ sealed class GoogleSignInResult {
     object Cancelled : GoogleSignInResult()
 }
 
+sealed class OAuthCallbackResult {
+    data class Tokens(
+        val accessToken: String,
+        val refreshToken: String? = null
+    ) : OAuthCallbackResult()
+
+    data class Error(val message: String) : OAuthCallbackResult()
+}
+
+data class OAuthJwtClaims(
+    val userId: String?,
+    val email: String?,
+    val displayName: String?,
+    val avatarUrl: String?
+)
+
+data class DeviceGoogleAccount(
+    val email: String,
+    val displayName: String,
+    val avatarUrl: String? = null
+)
+
 object GoogleAuthManager {
     private const val TAG = "GoogleAuthManager"
     private const val PREFS_NAME = "vibechat_device_google_accounts"
@@ -63,18 +89,39 @@ object GoogleAuthManager {
     }
 
     /**
-     * Remembers a Google/email account the user selected or authenticated with on this device
-     * so it remains visible inside the VibeChat Google account bottom sheet across sessions.
+     * Remembers a real Google/email account discovered or authenticated on this device
+     * so it remains visible inside the VibeChat Google account selection screen across sessions.
      */
-    fun rememberDeviceGoogleAccount(context: Context, email: String, displayName: String? = null) {
+    fun rememberDeviceGoogleAccount(
+        context: Context,
+        email: String,
+        displayName: String? = null,
+        avatarUrl: String? = null
+    ) {
         val cleanEmail = email.trim().lowercase()
         if (!Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()) return
-        val cleanName = displayName?.trim()?.takeIf { it.isNotBlank() } ?: deriveDisplayNameFromEmail(cleanEmail)
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val existing = prefs.getStringSet(KEY_ACCOUNTS_SET, emptySet())?.toMutableSet() ?: mutableSetOf()
+            val previousEntry = existing.firstOrNull {
+                it.substringBefore("|").equals(cleanEmail, ignoreCase = true)
+            }
+            val previousParts = previousEntry?.split("|", limit = 3).orEmpty()
+            val previousName = previousParts.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+            val previousAvatar = previousParts.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
+
+            val cleanName = displayName?.trim()?.takeIf { it.isNotBlank() }
+                ?: previousName
+                ?: deriveDisplayNameFromEmail(cleanEmail)
+            val cleanAvatar = avatarUrl?.trim()?.takeIf { it.isNotBlank() } ?: previousAvatar
+
             existing.removeAll { it.substringBefore("|").equals(cleanEmail, ignoreCase = true) }
-            existing.add("$cleanEmail|$cleanName")
+            val serialized = if (cleanAvatar != null) {
+                "$cleanEmail|$cleanName|$cleanAvatar"
+            } else {
+                "$cleanEmail|$cleanName"
+            }
+            existing.add(serialized)
             prefs.edit().putStringSet(KEY_ACCOUNTS_SET, existing).apply()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to persist chosen Google account: ${e.message}")
@@ -82,11 +129,11 @@ object GoogleAuthManager {
     }
 
     /**
-     * Returns all email accounts discovered on this device as (email, displayName) pairs:
-     * merges live AccountManager accounts with previously selected device accounts (never hardcoded).
+     * Returns all email accounts discovered on this device as DeviceGoogleAccount records:
+     * merges live AccountManager accounts with previously authenticated Google accounts (never hardcoded).
      */
-    fun getVisibleDeviceAccountEntries(context: Context): List<Pair<String, String>> {
-        val accountsByEmail = linkedMapOf<String, String>()
+    fun getVisibleDeviceGoogleAccounts(context: Context): List<DeviceGoogleAccount> {
+        val accountsByEmail = linkedMapOf<String, DeviceGoogleAccount>()
         try {
             val am = AccountManager.get(context)
             val allAccounts = buildList {
@@ -96,7 +143,11 @@ object GoogleAuthManager {
             for (acc in allAccounts) {
                 val candidate = acc.name.trim().lowercase()
                 if (Patterns.EMAIL_ADDRESS.matcher(candidate).matches() && !accountsByEmail.containsKey(candidate)) {
-                    accountsByEmail[candidate] = deriveDisplayNameFromEmail(candidate)
+                    accountsByEmail[candidate] = DeviceGoogleAccount(
+                        email = candidate,
+                        displayName = deriveDisplayNameFromEmail(candidate),
+                        avatarUrl = null
+                    )
                 }
             }
         } catch (e: Exception) {
@@ -106,17 +157,32 @@ object GoogleAuthManager {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val saved = prefs.getStringSet(KEY_ACCOUNTS_SET, emptySet()).orEmpty()
             for (entry in saved) {
-                val email = entry.substringBefore("|").trim().lowercase()
-                val name = entry.substringAfter("|", "").trim()
+                val parts = entry.split("|", limit = 3)
+                val email = parts.getOrNull(0)?.trim()?.lowercase().orEmpty()
+                val name = parts.getOrNull(1)?.trim().orEmpty()
+                val avatar = parts.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
                 if (Patterns.EMAIL_ADDRESS.matcher(email).matches()) {
-                    val resolvedName = name.ifBlank { accountsByEmail[email] ?: deriveDisplayNameFromEmail(email) }
-                    accountsByEmail[email] = resolvedName
+                    val existing = accountsByEmail[email]
+                    val resolvedName = name.ifBlank { existing?.displayName ?: deriveDisplayNameFromEmail(email) }
+                    accountsByEmail[email] = DeviceGoogleAccount(
+                        email = email,
+                        displayName = resolvedName,
+                        avatarUrl = avatar ?: existing?.avatarUrl
+                    )
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to read saved device accounts: ${e.message}")
         }
-        return accountsByEmail.entries.map { it.key to it.value }
+        return accountsByEmail.values.toList()
+    }
+
+    /**
+     * Returns all email accounts discovered on this device as (email, displayName) pairs:
+     * merges live AccountManager accounts with previously selected device accounts (never hardcoded).
+     */
+    fun getVisibleDeviceAccountEntries(context: Context): List<Pair<String, String>> {
+        return getVisibleDeviceGoogleAccounts(context).map { it.email to it.displayName }
     }
 
     /**
@@ -218,16 +284,116 @@ object GoogleAuthManager {
     }
 
     /**
-     * Launches the real Google OAuth 2.0 Web / Custom Tab flow
+     * Builds the official Supabase Google OAuth 2.0 authorization URI with prompt=select_account
+     * and optional login_hint for a chosen device account.
      */
-    fun launchGoogleOAuthWeb(context: Context) {
+    fun buildGoogleOAuthUri(loginHint: String? = null): Uri {
         val baseUrl = SupabaseClientManager.getProjectBaseUrl()
-        val oauthUrl = "$baseUrl/auth/v1/authorize?provider=google&redirect_to=vibechat://auth-callback"
-        Log.i(TAG, "Launching Google OAuth Web: $oauthUrl")
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(oauthUrl)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val builder = Uri.parse("$baseUrl/auth/v1/authorize").buildUpon()
+            .appendQueryParameter("provider", "google")
+            .appendQueryParameter("redirect_to", "vibechat://auth-callback")
+            .appendQueryParameter("prompt", "select_account")
+        val cleanHint = loginHint?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanHint != null) {
+            builder.appendQueryParameter("login_hint", cleanHint)
+        }
+        return builder.build()
+    }
+
+    /**
+     * Launches Google OAuth 2.0 in a Chrome Custom Tab ("Sign in - Google Accounts" / "Choose an account")
+     * with prompt=select_account so all signed-in Google accounts appear cleanly with avatars and names.
+     */
+    fun launchGoogleOAuthWeb(context: Context, loginHint: String? = null) {
+        val oauthUri = buildGoogleOAuthUri(loginHint)
+        Log.i(TAG, "Launching Google OAuth Custom Tab: $oauthUri")
+        val customTabsExtras = Bundle().apply {
+            putBinder("android.support.customtabs.extra.SESSION", null)
+        }
+        val intent = Intent(Intent.ACTION_VIEW, oauthUri).apply {
+            putExtras(customTabsExtras)
+            putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+            putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFFFFFFFF.toInt())
+            putExtra("android.support.customtabs.extra.SHARE_MENU_ITEM", false)
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         context.startActivity(intent)
+    }
+
+    private fun parseFormEncodedParams(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val map = linkedMapOf<String, String>()
+        raw.split("&").forEach { pair ->
+            if (pair.isBlank()) return@forEach
+            val idx = pair.indexOf('=')
+            val key = if (idx >= 0) pair.substring(0, idx) else pair
+            val value = if (idx >= 0) pair.substring(idx + 1) else ""
+            try {
+                val decodedKey = URLDecoder.decode(key, "UTF-8")
+                val decodedValue = URLDecoder.decode(value, "UTF-8")
+                if (decodedKey.isNotBlank()) {
+                    map[decodedKey] = decodedValue
+                }
+            } catch (_: Exception) {
+                if (key.isNotBlank()) map[key] = value
+            }
+        }
+        return map
+    }
+
+    fun parseOAuthCallbackUri(uri: Uri?): OAuthCallbackResult? {
+        if (uri == null) return null
+        if (!uri.scheme.equals("vibechat", ignoreCase = true) ||
+            !uri.host.equals("auth-callback", ignoreCase = true)
+        ) {
+            return null
+        }
+        val params = linkedMapOf<String, String>()
+        params.putAll(parseFormEncodedParams(uri.encodedQuery))
+        params.putAll(parseFormEncodedParams(uri.encodedFragment))
+
+        val errorDescription = params["error_description"]?.takeIf { it.isNotBlank() }
+        val error = params["error"]?.takeIf { it.isNotBlank() }
+        if (errorDescription != null || error != null) {
+            return OAuthCallbackResult.Error(errorDescription ?: error ?: "Google sign-in failed")
+        }
+
+        val accessToken = params["access_token"]?.takeIf { it.isNotBlank() }
+        val refreshToken = params["refresh_token"]?.takeIf { it.isNotBlank() }
+        if (accessToken != null) {
+            return OAuthCallbackResult.Tokens(
+                accessToken = accessToken,
+                refreshToken = refreshToken
+            )
+        }
+        return OAuthCallbackResult.Error("Google sign-in did not return a session token. Please try again.")
+    }
+
+    fun extractClaimsFromJwt(jwt: String): OAuthJwtClaims? {
+        return try {
+            val parts = jwt.split(".")
+            if (parts.size < 2) return null
+            val payloadBytes = Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+            val json = JSONObject(String(payloadBytes, Charsets.UTF_8))
+            val meta = json.optJSONObject("user_metadata")
+            val userId = json.optString("sub").takeIf { it.isNotBlank() }
+            val email = json.optString("email").takeIf { it.isNotBlank() }
+                ?: meta?.optString("email")?.takeIf { it.isNotBlank() }
+            val displayName = meta?.optString("full_name")?.takeIf { it.isNotBlank() }
+                ?: meta?.optString("name")?.takeIf { it.isNotBlank() }
+            val avatarUrl = meta?.optString("avatar_url")?.takeIf { it.isNotBlank() }
+                ?: meta?.optString("picture")?.takeIf { it.isNotBlank() }
+            OAuthJwtClaims(
+                userId = userId,
+                email = email,
+                displayName = displayName,
+                avatarUrl = avatarUrl
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun hasValidWebClientId(clientId: String): Boolean {
