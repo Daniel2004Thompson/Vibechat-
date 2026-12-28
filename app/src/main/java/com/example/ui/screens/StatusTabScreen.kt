@@ -7,7 +7,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -26,20 +28,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -51,6 +56,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,12 +71,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -78,10 +86,12 @@ import com.example.data.local.StatusStoryEntity
 import com.example.data.repository.UserSessionPrefs
 import com.example.ui.components.StoryRingAvatar
 import com.example.ui.components.VibeAvatar
+import com.example.ui.components.VibeMainScreenBackdrop
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.OutfitFontFamily
 import com.example.ui.theme.PlusJakartaFontFamily
 import com.example.ui.theme.StatusBackgroundColors
+import com.example.ui.theme.VibeBlue
 import com.example.ui.viewmodel.GroupedStatusUser
 import com.example.util.DateUtils
 import kotlinx.coroutines.delay
@@ -93,36 +103,54 @@ fun StatusTabScreen(
     onCreateStatusClick: () -> Unit,
     onOpenUserStories: (GroupedStatusUser) -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val myGroup = groupedStatuses.find {
         it.userId == session.userId ||
-        it.userId == "user_me" ||
-        it.userName == "My Status" ||
-        (session.email.isNotBlank() && it.userId.equals(session.email, ignoreCase = true))
+            it.userId == "user_me" ||
+            it.userName == "My Status" ||
+            (session.email.isNotBlank() && it.userId.equals(session.email, ignoreCase = true))
     }
     val otherGroups = groupedStatuses.filter { it != myGroup }
     val recentUpdates = otherGroups.filter { it.hasUnviewed }
     val viewedUpdates = otherGroups.filter { !it.hasUnviewed }
+    var showAllContactStatuses by rememberSaveable { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        VibeMainScreenBackdrop(isDark = isDark)
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 104.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Top Header matching reference: Status + royal blue '+' icon
             item {
-                Text(
-                    text = "Status Updates",
-                    style = MaterialTheme.typography.headlineLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Share 24-hour text vibes & photo stories with your contacts",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Status",
+                        style = MaterialTheme.typography.headlineLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    IconButton(
+                        onClick = onCreateStatusClick,
+                        modifier = Modifier.testTag("status_top_add_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Add Status",
+                            tint = VibeBlue,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
             }
 
-            // My Status Card
+            // My Status Card matching reference: Circular avatar + My Status / Just now + blue pill "Add Status" button
             item {
                 Card(
                     modifier = Modifier
@@ -137,14 +165,14 @@ fun StatusTabScreen(
                         }
                         .testTag("my_status_card"),
                     shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-                    )
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box {
@@ -156,6 +184,7 @@ fun StatusTabScreen(
                                     segmentCount = myGroup.stories.size,
                                     hasUnviewed = true,
                                     size = 58.dp,
+                                    showOnlineBadge = true,
                                     onClick = { onOpenUserStories(myGroup) }
                                 )
                             } else {
@@ -168,86 +197,111 @@ fun StatusTabScreen(
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
-                                        .size(22.dp)
+                                        .size(20.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary),
+                                        .background(Color(0xFF22C55E))
+                                        .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Add,
                                         contentDescription = "Add status",
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(15.dp)
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp)
                                     )
                                 }
                             }
                         }
 
-                        Spacer(modifier = Modifier.width(14.dp))
+                        Spacer(modifier = Modifier.width(12.dp))
 
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "My Status",
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
                             )
                             Text(
                                 text = if (myGroup != null) {
-                                    "${myGroup.stories.size} active update(s) • Tap to view"
+                                    DateUtils.formatRelativeTime(myGroup.stories.last().createdAtMillis)
                                 } else {
-                                    "Tap to add a text or photo status update"
+                                    "Tap to share a vibe"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
+                        Spacer(modifier = Modifier.width(8.dp))
+
                         Button(
                             onClick = onCreateStatusClick,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VibeBlue,
+                                contentColor = Color.White
+                            ),
                             modifier = Modifier.testTag("add_status_button")
                         ) {
-                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Post")
+                            Text(
+                                text = "Add Status",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
             }
 
-            if (otherGroups.isEmpty()) {
+            // Recent Updates Section (Circular avatars row matching reference)
+            item {
+                Text(
+                    text = "Recent Updates",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            if (recentUpdates.isEmpty()) {
                 item {
                     Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 12.dp),
-                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
                         colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
                         )
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(24.dp),
+                                .padding(horizontal = 20.dp, vertical = 22.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Visibility,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                modifier = Modifier.size(36.dp)
+                                tint = VibeBlue.copy(alpha = 0.7f),
+                                modifier = Modifier.size(30.dp)
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "No status updates",
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "No recent updates yet",
+                                style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "Status updates from people you have added to your contacts will appear here.",
+                                text = "Status updates from your contacts will appear here as circular stories.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
@@ -255,50 +309,149 @@ fun StatusTabScreen(
                         }
                     }
                 }
-            }
-
-            if (recentUpdates.isNotEmpty()) {
+            } else {
                 item {
-                    Text(
-                        text = "Recent Updates",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                items(recentUpdates, key = { it.userId }) { group ->
-                    StatusUserRow(group = group, onClick = { onOpenUserStories(group) })
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp)
+                    ) {
+                        items(recentUpdates, key = { "recent_${it.userId}" }) { group ->
+                            StatusCircleItem(
+                                group = group,
+                                hasUnviewed = true,
+                                onClick = { onOpenUserStories(group) }
+                            )
+                        }
+                    }
                 }
             }
 
+            // Viewed Updates Section
             if (viewedUpdates.isNotEmpty()) {
                 item {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Viewed Updates",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Viewed Updates",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        TextButton(onClick = { onOpenUserStories(viewedUpdates.first()) }) {
+                            Text("See All", color = VibeBlue, fontWeight = FontWeight.SemiBold)
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = null,
+                                tint = VibeBlue,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                 }
 
-                items(viewedUpdates, key = { it.userId }) { group ->
+                item {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        contentPadding = PaddingValues(vertical = 2.dp)
+                    ) {
+                        items(viewedUpdates, key = { "viewed_${it.userId}" }) { group ->
+                            StatusCircleItem(
+                                group = group,
+                                hasUnviewed = false,
+                                onClick = { onOpenUserStories(group) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Contact Status List Section
+            if (otherGroups.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Contact Status",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (otherGroups.size > 3) {
+                            TextButton(onClick = { showAllContactStatuses = !showAllContactStatuses }) {
+                                Text(
+                                    text = if (showAllContactStatuses) "Show Less" else "See All",
+                                    color = VibeBlue,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = null,
+                                    tint = VibeBlue,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val displayedContactStatuses = if (showAllContactStatuses) otherGroups else otherGroups.take(4)
+                items(displayedContactStatuses, key = { "contact_status_${it.userId}" }) { group ->
                     StatusUserRow(group = group, onClick = { onOpenUserStories(group) })
                 }
             }
         }
+    }
+}
 
-        FloatingActionButton(
-            onClick = onCreateStatusClick,
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(20.dp)
-                .testTag("create_status_fab")
-        ) {
-            Icon(Icons.Default.Edit, contentDescription = "Create Status")
-        }
+@Composable
+private fun StatusCircleItem(
+    group: GroupedStatusUser,
+    hasUnviewed: Boolean,
+    onClick: () -> Unit
+) {
+    val latest = group.stories.last()
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .width(72.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 2.dp)
+            .testTag("status_circle_${group.userId}")
+    ) {
+        StoryRingAvatar(
+            name = group.userName,
+            avatarColorHex = group.userAvatarColor,
+            avatarUri = group.userAvatarUri,
+            segmentCount = group.stories.size,
+            hasUnviewed = hasUnviewed,
+            size = 64.dp,
+            showOnlineBadge = true,
+            onClick = onClick
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = group.userName.substringBefore(" "),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = DateUtils.formatRelativeTime(latest.createdAtMillis),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
     }
 }
 
@@ -315,6 +468,7 @@ private fun StatusUserRow(
             .clickable(onClick = onClick)
             .testTag("status_user_${group.userId}"),
         shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Row(
@@ -323,33 +477,36 @@ private fun StatusUserRow(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StoryRingAvatar(
+            VibeAvatar(
                 name = group.userName,
                 avatarColorHex = group.userAvatarColor,
                 avatarUri = group.userAvatarUri,
-                segmentCount = group.stories.size,
-                hasUnviewed = group.hasUnviewed,
-                size = 56.dp,
-                onClick = onClick
+                size = 48.dp,
+                isOnline = true,
+                showOnlineIndicator = true
             )
-            Spacer(modifier = Modifier.width(14.dp))
+            Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = group.userName,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = latest.content.replace("\n", " "),
+                    text = latest.content.replace("\n", " ").ifBlank { "Online" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = DateUtils.formatRelativeTime(latest.createdAtMillis),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "View status",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -515,8 +672,8 @@ fun CreateStatusScreen(
                         currentFontStyle
                     )
                 },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
+                containerColor = VibeBlue,
+                contentColor = Color.White,
                 shape = CircleShape,
                 modifier = Modifier.testTag("publish_status_button")
             ) {
@@ -814,12 +971,12 @@ fun StatusStoryViewerScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary)
+                        .background(VibeBlue)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send status reply",
-                        tint = MaterialTheme.colorScheme.onPrimary
+                        tint = Color.White
                     )
                 }
             }

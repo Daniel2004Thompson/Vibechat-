@@ -18,7 +18,7 @@ data class UserSessionPrefs(
     val username: String = "",
     val bio: String = "Hey there! I'm vibing on VibeChat ✨",
     val statusText: String = "Available",
-    val avatarColor: String = "#00A859",
+    val avatarColor: String = "#0066E6",
     val avatarUri: String? = null,
     val accessToken: String? = null,
     val refreshToken: String? = null,
@@ -27,6 +27,8 @@ data class UserSessionPrefs(
     val readReceiptsEnabled: Boolean = true,
     val onlineStatusVisible: Boolean = true,
     val notificationsEnabled: Boolean = true,
+    val groupNotificationsEnabled: Boolean = true,
+    val callNotificationsEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
     val rememberedLogin: String = ""
 )
@@ -50,6 +52,8 @@ class UserPreferencesRepository(private val context: Context) {
         val READ_RECEIPTS = booleanPreferencesKey("read_receipts")
         val ONLINE_STATUS = booleanPreferencesKey("online_status")
         val NOTIFICATIONS = booleanPreferencesKey("notifications")
+        val GROUP_NOTIFICATIONS = booleanPreferencesKey("group_notifications")
+        val CALL_NOTIFICATIONS = booleanPreferencesKey("call_notifications")
         val VIBRATION = booleanPreferencesKey("vibration")
         val REMEMBERED_LOGIN = stringPreferencesKey("remembered_login")
     }
@@ -63,7 +67,7 @@ class UserPreferencesRepository(private val context: Context) {
             username = prefs[Keys.USERNAME] ?: "",
             bio = prefs[Keys.BIO] ?: "Hey there! I'm vibing on VibeChat ✨",
             statusText = prefs[Keys.STATUS_TEXT] ?: "Available",
-            avatarColor = prefs[Keys.AVATAR_COLOR] ?: "#00A859",
+            avatarColor = prefs[Keys.AVATAR_COLOR] ?: "#0066E6",
             avatarUri = prefs[Keys.AVATAR_URI],
             accessToken = prefs[Keys.ACCESS_TOKEN],
             refreshToken = prefs[Keys.REFRESH_TOKEN],
@@ -72,6 +76,8 @@ class UserPreferencesRepository(private val context: Context) {
             readReceiptsEnabled = prefs[Keys.READ_RECEIPTS] ?: true,
             onlineStatusVisible = prefs[Keys.ONLINE_STATUS] ?: true,
             notificationsEnabled = prefs[Keys.NOTIFICATIONS] ?: true,
+            groupNotificationsEnabled = prefs[Keys.GROUP_NOTIFICATIONS] ?: true,
+            callNotificationsEnabled = prefs[Keys.CALL_NOTIFICATIONS] ?: true,
             vibrationEnabled = prefs[Keys.VIBRATION] ?: true,
             rememberedLogin = prefs[Keys.REMEMBERED_LOGIN] ?: ""
         )
@@ -175,6 +181,14 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.NOTIFICATIONS] = enabled }
+    }
+
+    suspend fun setGroupNotificationsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GROUP_NOTIFICATIONS] = enabled }
+    }
+
+    suspend fun setCallNotificationsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.CALL_NOTIFICATIONS] = enabled }
     }
 
     suspend fun setVibrationEnabled(enabled: Boolean) {

@@ -1958,8 +1958,16 @@ class VibeChatRepository(
 
     // --- Supabase Chat (Exact RPC & Table Contract) Helpers ---
 
-    suspend fun syncChatRoomsFromSupabase(currentUserId: String): Result<Int> = withContext(Dispatchers.IO) {
-        val res = com.example.data.remote.SupabaseChatService.fetchVisibleRooms(currentUserId)
+    suspend fun syncChatRoomsFromSupabase(
+        currentUserId: String,
+        selfDisplayName: String = "",
+        selfUsername: String = ""
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val selfLabels = setOf(selfDisplayName, selfUsername)
+            .map { it.trim().removePrefix("@").lowercase() }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val res = com.example.data.remote.SupabaseChatService.fetchVisibleRooms(currentUserId, selfLabels)
         res.onSuccess { rooms ->
             rooms.forEach { room ->
                 if (!room.otherUserId.isNullOrBlank()) {
@@ -1981,16 +1989,27 @@ class VibeChatRepository(
                 val participantCsv = listOfNotNull(currentUserId.takeIf { it.isNotBlank() }, room.otherUserId)
                     .distinct()
                     .joinToString(",")
+                val existingIsSelfNamed = existingConv != null && !room.isGroup &&
+                    selfLabels.contains(existingConv.name.trim().removePrefix("@").lowercase())
+                val resolvedName = room.name
+                    .takeIf {
+                        it.isNotBlank() &&
+                            !it.equals("Chat", ignoreCase = true) &&
+                            (room.isGroup || !selfLabels.contains(it.trim().removePrefix("@").lowercase()))
+                    }
+                    ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
+                    ?: "Chat"
                 dao.upsertConversation(
                     (existingConv ?: ConversationEntity(
                         id = room.roomId,
-                        name = room.name,
+                        name = resolvedName,
                         isGroup = room.isGroup,
-                        avatarColor = "#00A859",
+                        avatarColor = "#0066E6",
                         participantIdsCsv = participantCsv
                     )).copy(
-                        name = room.name.ifBlank { existingConv?.name ?: "Chat" },
+                        name = resolvedName,
                         isGroup = room.isGroup,
+                        avatarColor = if (existingConv == null || existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
                         participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
                         lastMessageText = room.lastMessageBody,
                         lastMessageTimestamp = room.lastMessageCreatedAtMillis,
@@ -2000,6 +2019,11 @@ class VibeChatRepository(
             }
         }
         res.map { it.size }
+    }
+
+    suspend fun clearCachedChatsForSignOut() = withContext(Dispatchers.IO) {
+        dao.clearAllMessages()
+        dao.clearAllConversations()
     }
 
     suspend fun syncChatMessagesForRoom(
@@ -2015,8 +2039,8 @@ class VibeChatRepository(
                     id = dto.id,
                     conversationId = dto.roomId,
                     senderId = dto.senderId,
-                    senderName = if (dto.senderId == currentUserId) "You" else (senderProfile?.displayName ?: "User"),
-                    senderAvatarColor = senderProfile?.avatarColor ?: "#00A859",
+                    senderName = if (dto.senderId.equals(currentUserId, ignoreCase = true)) "You" else (senderProfile?.displayName ?: "User"),
+                    senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
                     content = dto.body,
                     messageType = if (dto.isDeleted) "DELETED" else "TEXT",
                     replyToMessageId = dto.replyTo,
@@ -2042,6 +2066,7 @@ class VibeChatRepository(
         peerDisplayName: String,
         peerAvatarUrl: String?
     ) = withContext(Dispatchers.IO) {
+        val resolvedPeerName = peerDisplayName.ifBlank { peerUsername.ifBlank { "Chat" } }
         if (peerId.isNotBlank()) {
             val existingPeer = dao.getProfileById(peerId)
             dao.upsertProfile(
@@ -2049,29 +2074,44 @@ class VibeChatRepository(
                     id = peerId,
                     email = "",
                     username = peerUsername,
-                    displayName = peerDisplayName.ifBlank { "@$peerUsername" },
-                    avatarColor = "#00A859",
+                    displayName = resolvedPeerName,
+                    avatarColor = "#0066E6",
                     avatarUri = peerAvatarUrl
                 )).copy(
                     username = peerUsername.ifBlank { existingPeer?.username.orEmpty() },
-                    displayName = peerDisplayName.ifBlank { existingPeer?.displayName ?: "@$peerUsername" },
+                    displayName = resolvedPeerName.ifBlank { existingPeer?.displayName ?: peerUsername },
+                    avatarColor = if (existingPeer == null || existingPeer.avatarColor == "#00A859") "#0066E6" else existingPeer.avatarColor,
                     avatarUri = peerAvatarUrl ?: existingPeer?.avatarUri,
                     isSavedContact = true
                 )
             )
         }
+        val participantCsv = listOf(currentUserId, peerId)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(",")
         val existingConv = dao.getConversationById(roomId)
         if (existingConv == null) {
             dao.upsertConversation(
                 ConversationEntity(
                     id = roomId,
-                    name = peerDisplayName.ifBlank { "@$peerUsername" },
+                    name = resolvedPeerName,
                     isGroup = false,
-                    avatarColor = "#00A859",
+                    avatarColor = "#0066E6",
                     avatarUri = peerAvatarUrl,
-                    participantIdsCsv = listOf(currentUserId, peerId).filter { it.isNotBlank() }.distinct().joinToString(","),
+                    participantIdsCsv = participantCsv,
                     lastMessageText = "",
                     lastMessageTimestamp = System.currentTimeMillis()
+                )
+            )
+        } else if (!existingConv.isGroup) {
+            // Always update cached direct-room title & peer IDs (critical when switching accounts on same device!)
+            dao.upsertConversation(
+                existingConv.copy(
+                    name = resolvedPeerName,
+                    avatarColor = if (existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
+                    avatarUri = peerAvatarUrl ?: existingConv.avatarUri,
+                    participantIdsCsv = participantCsv.ifBlank { existingConv.participantIdsCsv }
                 )
             )
         }
@@ -2083,15 +2123,17 @@ class VibeChatRepository(
         currentUserName: String,
         currentUserColor: String
     ) = withContext(Dispatchers.IO) {
+        val isMine = dto.senderId.equals(currentUserId, ignoreCase = true)
         val existingConv = dao.getConversationById(dto.roomId)
         if (existingConv == null) {
             val senderProfile = dao.getProfileById(dto.senderId)
+            val fallbackName = if (isMine) "Chat" else (senderProfile?.displayName?.ifBlank { senderProfile.username } ?: "Chat")
             dao.upsertConversation(
                 ConversationEntity(
                     id = dto.roomId,
-                    name = senderProfile?.displayName?.ifBlank { "@${senderProfile.username}" } ?: "Chat",
+                    name = fallbackName,
                     isGroup = false,
-                    avatarColor = senderProfile?.avatarColor ?: "#00A859",
+                    avatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
                     participantIdsCsv = listOf(currentUserId, dto.senderId).filter { it.isNotBlank() }.distinct().joinToString(","),
                     lastMessageText = dto.body,
                     lastMessageTimestamp = dto.createdAtMillis
@@ -2099,7 +2141,6 @@ class VibeChatRepository(
             )
         }
         val replyTarget = dto.replyTo?.let { dao.getMessageById(it) }
-        val isMine = dto.senderId == currentUserId
         val senderProfile = dao.getProfileById(dto.senderId)
         dao.upsertMessage(
             MessageEntity(
@@ -2107,7 +2148,7 @@ class VibeChatRepository(
                 conversationId = dto.roomId,
                 senderId = dto.senderId,
                 senderName = if (isMine) currentUserName else (senderProfile?.displayName ?: "User"),
-                senderAvatarColor = if (isMine) currentUserColor else (senderProfile?.avatarColor ?: "#00A859"),
+                senderAvatarColor = if (isMine) currentUserColor else (senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6"),
                 content = dto.body,
                 messageType = if (dto.isDeleted) "DELETED" else "TEXT",
                 replyToMessageId = dto.replyTo,

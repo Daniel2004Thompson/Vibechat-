@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +20,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.collectAsState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -143,7 +146,7 @@ fun VibeAvatar(
                     .align(Alignment.BottomEnd)
                     .size(size * 0.28f)
                     .clip(CircleShape)
-                    .background(if (isOnline) VibeBlueLight else Color(0xFF94A3B8))
+                    .background(if (isOnline) Color(0xFF22C55E) else Color(0xFF94A3B8))
                     .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
             )
         }
@@ -159,11 +162,12 @@ fun StoryRingAvatar(
     modifier: Modifier = Modifier,
     avatarUri: String? = null,
     size: Dp = 58.dp,
+    showOnlineBadge: Boolean = false,
     onClick: () -> Unit = {}
 ) {
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val secondaryColor = MaterialTheme.colorScheme.secondary
-    val viewedColor = MaterialTheme.colorScheme.outline
+    val activeRingStart = Color(0xFF22C55E)
+    val activeRingEnd = VibeBlue
+    val viewedColor = Color(0xFF8FA3BD).copy(alpha = 0.78f)
 
     Box(
         modifier = modifier
@@ -173,7 +177,7 @@ fun StoryRingAvatar(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val strokeWidth = 3.dp.toPx()
+            val strokeWidth = 2.8.dp.toPx()
             val count = segmentCount.coerceAtLeast(1)
             val gapDegrees = if (count == 1) 0f else 10f
             val sweepPerSegment = (360f - (gapDegrees * count)) / count
@@ -182,7 +186,7 @@ fun StoryRingAvatar(
                 val startAngle = -90f + i * (sweepPerSegment + gapDegrees)
                 drawArc(
                     brush = if (hasUnviewed) {
-                        Brush.sweepGradient(listOf(primaryColor, secondaryColor, primaryColor))
+                        Brush.sweepGradient(listOf(activeRingStart, activeRingEnd, activeRingStart))
                     } else {
                         Brush.linearGradient(listOf(viewedColor, viewedColor))
                     },
@@ -198,8 +202,20 @@ fun StoryRingAvatar(
             name = name,
             avatarColorHex = avatarColorHex,
             avatarUri = avatarUri,
-            size = size - 10.dp
+            size = size - 9.dp
         )
+
+        if (showOnlineBadge) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(2.dp)
+                    .size(size * 0.24f)
+                    .clip(CircleShape)
+                    .background(Color(0xFF22C55E))
+                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+            )
+        }
     }
 }
 
@@ -212,111 +228,149 @@ fun VoiceWaveformPlayer(
     voiceRecorderHelper: VoiceRecorderHelper,
     modifier: Modifier = Modifier
 ) {
-    var isPlaying by remember { mutableStateOf(false) }
-    var progress by remember { mutableFloatStateOf(0f) }
+    val activeUri by voiceRecorderHelper.activePlaybackUri.collectAsState()
+    val helperIsPlaying by voiceRecorderHelper.isPlaying.collectAsState()
+    val helperProgress by voiceRecorderHelper.playbackProgress.collectAsState()
+    val helperCurrentSec by voiceRecorderHelper.playbackCurrentSec.collectAsState()
+    val helperDurationSec by voiceRecorderHelper.playbackDurationSec.collectAsState()
+    val playbackSpeed by voiceRecorderHelper.playbackSpeed.collectAsState()
 
-    LaunchedEffect(isPlaying, durationSec) {
-        if (isPlaying) {
-            val totalMs = (durationSec.coerceAtLeast(2) * 1000L)
-            val stepMs = 80L
-            var elapsed = (progress * totalMs).toLong()
-            while (isPlaying && elapsed < totalMs) {
-                delay(stepMs)
-                elapsed += stepMs
-                progress = (elapsed.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
-            }
-            if (elapsed >= totalMs) {
-                isPlaying = false
-                progress = 0f
-            }
-        }
-    }
+    var localError by remember(mediaUri) { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
+    val isThisActive = !mediaUri.isNullOrBlank() && activeUri == mediaUri
+    val isPlaying = isThisActive && helperIsPlaying
+    val progress = if (isThisActive) helperProgress else 0f
+    val totalSec = if (isThisActive && helperDurationSec > 0) helperDurationSec else durationSec.coerceAtLeast(1)
+
+    DisposableEffect(mediaUri) {
         onDispose {
-            if (isPlaying) {
+            if (isThisActive) {
                 voiceRecorderHelper.stopPlayback()
             }
         }
     }
 
-    val activeBarColor = if (isOutgoing) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.primary
+    val activeBarColor = if (isOutgoing) VibeBlue else VibeBlue
+    val inactiveBarColor = activeBarColor.copy(alpha = 0.28f)
+    val speedLabel = when (playbackSpeed) {
+        1.5f -> "1.5x"
+        2.0f -> "2x"
+        else -> "1x"
     }
-    val inactiveBarColor = activeBarColor.copy(alpha = 0.32f)
 
-    Row(
-        modifier = modifier
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconButton(
-            onClick = {
-                if (isPlaying) {
-                    voiceRecorderHelper.stopPlayback()
-                    isPlaying = false
-                } else {
-                    isPlaying = true
-                    voiceRecorderHelper.playAudioFile(mediaUri) {
-                        isPlaying = false
-                        progress = 0f
-                    }
-                }
-            },
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(activeBarColor.copy(alpha = 0.16f))
-        ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
-                tint = activeBarColor
-            )
-        }
-
-        Spacer(modifier = Modifier.width(10.dp))
-
+    Column(modifier = modifier) {
         Row(
-            modifier = Modifier
-                .weight(1f)
-                .height(30.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            modifier = Modifier.padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val bars = if (amplitudes.isEmpty()) {
-                listOf(0.3f, 0.6f, 0.85f, 0.45f, 0.9f, 0.5f, 0.7f, 0.4f, 0.8f, 0.6f, 0.35f, 0.75f, 0.55f, 0.4f)
-            } else {
-                amplitudes
+            IconButton(
+                onClick = {
+                    if (isPlaying) {
+                        voiceRecorderHelper.pausePlayback()
+                    } else {
+                        localError = null
+                        val started = voiceRecorderHelper.playAudioFile(
+                            pathOrUrl = mediaUri,
+                            onCompletion = { localError = null },
+                            onError = { msg -> localError = msg }
+                        )
+                        if (!started && localError == null) {
+                            localError = "Audio unavailable"
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .padding(4.dp)
+                    .clip(CircleShape)
+                    .background(activeBarColor.copy(alpha = 0.14f))
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
+                    tint = activeBarColor
+                )
             }
-            bars.forEachIndexed { index, amp ->
-                val barFraction = index.toFloat() / bars.size.toFloat()
-                val isHighlighted = barFraction <= progress
-                val barHeight = (amp.coerceIn(0.18f, 1f) * 26f).dp
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(barHeight)
-                        .clip(RoundedCornerShape(50))
-                        .background(if (isHighlighted) activeBarColor else inactiveBarColor)
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            val bars = remember(amplitudes) {
+                if (amplitudes.isEmpty()) {
+                    listOf(0.3f, 0.6f, 0.85f, 0.45f, 0.9f, 0.5f, 0.7f, 0.4f, 0.8f, 0.6f, 0.35f, 0.75f, 0.55f, 0.4f, 0.65f, 0.5f)
+                } else {
+                    amplitudes
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                bars.forEachIndexed { index, amp ->
+                    val barFraction = (index + 1).toFloat() / bars.size.toFloat()
+                    val isHighlighted = barFraction <= progress
+                    val barHeight = (amp.coerceIn(0.18f, 1f) * 26f).dp
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clickable {
+                                if (isThisActive) {
+                                    voiceRecorderHelper.seekTo(barFraction, mediaUri)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(barHeight)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (isHighlighted) activeBarColor else inactiveBarColor)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            val displaySec = if (isThisActive && helperCurrentSec > 0) helperCurrentSec else totalSec
+            Text(
+                text = DateUtils.formatDurationSeconds(displaySec),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.width(4.dp))
+
+            Surface(
+                onClick = { voiceRecorderHelper.cyclePlaybackSpeed() },
+                shape = RoundedCornerShape(50),
+                color = activeBarColor.copy(alpha = 0.14f),
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                Text(
+                    text = speedLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = activeBarColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.width(10.dp))
-
-        val displaySec = if (isPlaying) {
-            ((1f - progress) * durationSec).toInt().coerceAtLeast(0)
-        } else {
-            durationSec
+        localError?.let { err ->
+            Text(
+                text = err,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(start = 12.dp, bottom = 2.dp)
+            )
         }
-        Text(
-            text = DateUtils.formatDurationSeconds(displaySec),
-            style = MaterialTheme.typography.labelMedium,
-            color = activeBarColor.copy(alpha = 0.9f)
-        )
     }
 }
 
@@ -324,6 +378,7 @@ fun VoiceWaveformPlayer(
 fun LiveRecordingWaveform(
     durationSec: Int,
     currentAmplitude: Float,
+    isPaused: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "rec_pulse")
@@ -346,12 +401,15 @@ fun LiveRecordingWaveform(
             modifier = Modifier
                 .size(10.dp)
                 .clip(CircleShape)
-                .background(Color(0xFFF43F5E).copy(alpha = pulseAlpha))
+                .background(
+                    if (isPaused) Color(0xFFF59E0B)
+                    else Color(0xFFF43F5E).copy(alpha = pulseAlpha)
+                )
         )
         Text(
-            text = DateUtils.formatDurationSeconds(durationSec),
+            text = if (isPaused) "${DateUtils.formatDurationSeconds(durationSec)} Paused" else DateUtils.formatDurationSeconds(durationSec),
             style = MaterialTheme.typography.titleSmall,
-            color = Color(0xFFF43F5E),
+            color = if (isPaused) Color(0xFFD97706) else Color(0xFFF43F5E),
             fontWeight = FontWeight.Bold
         )
         Row(
@@ -361,16 +419,20 @@ fun LiveRecordingWaveform(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            for (i in 0 until 16) {
-                val factor = ((kotlin.math.sin((i + durationSec) * 0.9) * 0.35 + 0.65) * currentAmplitude)
-                    .toFloat()
-                    .coerceIn(0.2f, 1f)
+            for (i in 0 until 14) {
+                val factor = if (isPaused) {
+                    0.22f
+                } else {
+                    ((kotlin.math.sin((i + durationSec) * 0.9) * 0.35 + 0.65) * currentAmplitude)
+                        .toFloat()
+                        .coerceIn(0.2f, 1f)
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height((factor * 22f).dp)
                         .clip(RoundedCornerShape(50))
-                        .background(VibeBlue)
+                        .background(if (isPaused) VibeBlue.copy(alpha = 0.4f) else VibeBlue)
                 )
             }
         }
@@ -383,30 +445,31 @@ fun SupabaseConnectionBadge(
     modifier: Modifier = Modifier
 ) {
     val isConnected = SupabaseClientManager.isConfigured
-    val badgeColor = if (isConnected) VibeBlue else VibeCyan
+    val dotColor = if (isConnected) Color(0xFF22C55E) else VibeCyan
     Surface(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(50),
-        color = badgeColor.copy(alpha = 0.14f),
-        border = androidx.compose.foundation.BorderStroke(1.dp, badgeColor.copy(alpha = 0.42f))
+        color = Color(0xFFEAF3FF),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFD0E3FF))
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = if (isConnected) Icons.Default.CloudDone else Icons.Default.Storage,
-                contentDescription = "Cloud Service Status",
-                tint = badgeColor,
-                modifier = Modifier.size(14.dp)
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
             )
             Text(
                 text = "Cloud Service Connected",
                 style = MaterialTheme.typography.labelSmall,
-                color = badgeColor,
-                fontWeight = FontWeight.SemiBold
+                color = Color(0xFF0B1F44),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
         }
     }

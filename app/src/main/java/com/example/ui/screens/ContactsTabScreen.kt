@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Clear
@@ -30,16 +32,16 @@ import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,16 +52,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.local.UserProfileEntity
 import com.example.ui.components.ExactUserSearchState
 import com.example.ui.components.ExactUsernameSearchCard
 import com.example.ui.components.VibeAvatar
+import com.example.ui.components.VibeMainScreenBackdrop
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.AvatarColors
+import com.example.ui.theme.VibeBlue
+import com.example.ui.theme.VibeNavy
 import com.example.ui.viewmodel.ContactFilterType
 
 @Composable
@@ -85,62 +94,85 @@ fun ContactsTabScreen(
     var showAddContactDialog by remember { mutableStateOf(false) }
     var selectedContactDetail by remember { mutableStateOf<UserProfileEntity?>(null) }
 
-    val onlineContacts = contacts.filter { (onlineUserIds.contains(it.id) || it.isOnline) && !it.isBlocked }
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val navyText = if (isDark) MaterialTheme.colorScheme.onBackground else VibeNavy
+    val cardBg = if (isDark) MaterialTheme.colorScheme.surface else Color.White
+    val cardBorder = if (isDark) {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+    } else {
+        BorderStroke(1.dp, Color(0xFFE6EFFC))
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        VibeMainScreenBackdrop(isDark = isDark)
+
         Column(modifier = Modifier.fillMaxSize()) {
             // Top Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
-                    Text(
-                        text = "Contacts",
-                        style = MaterialTheme.typography.headlineLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "${contacts.size} people • ${onlineContacts.size} online now",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "Contacts",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = navyText
+                )
 
-                Button(
+                IconButton(
                     onClick = { showAddContactDialog = true },
-                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.testTag("add_contact_top_button")
                 ) {
-                    Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Add")
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Add Contact",
+                        tint = VibeBlue,
+                        modifier = Modifier.size(28.dp)
+                    )
                 }
             }
 
-            // Search Bar
+            // Rounded Ice-Blue Search Field
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Filter saved contacts…") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                placeholder = {
+                    Text(
+                        text = "Search contacts…",
+                        color = if (isDark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF5D7699),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = navyText.copy(alpha = 0.78f)
+                    )
+                },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
                         IconButton(onClick = { onSearchQueryChange("") }) {
-                            Icon(Icons.Default.Clear, contentDescription = "Clear")
+                            Icon(
+                                imageVector = Icons.Default.Clear,
+                                contentDescription = "Clear",
+                                tint = navyText.copy(alpha = 0.65f)
+                            )
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(50),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                    focusedContainerColor = if (isDark) MaterialTheme.colorScheme.surface else Color(0xFFECF3FD),
+                    unfocusedContainerColor = if (isDark) MaterialTheme.colorScheme.surface else Color(0xFFECF3FD),
+                    focusedBorderColor = VibeBlue,
+                    unfocusedBorderColor = Color.Transparent,
+                    cursorColor = VibeBlue
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -148,46 +180,51 @@ fun ContactsTabScreen(
                     .testTag("contact_search_input")
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Filter Chips
+            // Filter Pills: All / Online / Recent
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(ContactFilterType.entries) { filter ->
                     val isSelected = selectedFilter == filter
-                    FilterChip(
-                        selected = isSelected,
+                    Surface(
                         onClick = { onFilterChange(filter) },
-                        label = {
+                        shape = RoundedCornerShape(50),
+                        color = when {
+                            isSelected -> VibeBlue
+                            isDark -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                            else -> Color(0xFFEFF5FF)
+                        },
+                        border = when {
+                            isSelected -> null
+                            isDark -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            else -> BorderStroke(1.dp, Color(0xFFD9E7FC))
+                        },
+                        modifier = Modifier.height(40.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 22.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Text(
                                 text = filter.label,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isSelected) Color.White else navyText
                             )
-                        },
-                        shape = RoundedCornerShape(50),
-                        colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ),
-                        border = androidx.compose.material3.FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = isSelected,
-                            borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                            selectedBorderColor = MaterialTheme.colorScheme.primary
-                        )
-                    )
+                        }
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 item(key = "exact_username_lookup") {
                     ExactUsernameSearchCard(
@@ -195,11 +232,11 @@ fun ContactsTabScreen(
                         isStartingChat = isStartingExactChat,
                         onSearchExactUsername = onSearchExactUser,
                         onStartChatByUsername = onStartChatByExactUsername,
-                        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                        modifier = Modifier.padding(bottom = 2.dp)
                     )
                 }
 
-                // WhatsApp-style "Message yourself" entry
+                // "Message yourself" card
                 val cleanQuery = searchQuery.trim().removePrefix("@").lowercase()
                 val showSelfCard = cleanQuery.isBlank() ||
                     cleanQuery.contains("you") ||
@@ -209,7 +246,7 @@ fun ContactsTabScreen(
                     (currentUserUsername.isNotBlank() && currentUserUsername.lowercase().contains(cleanQuery))
 
                 if (showSelfCard) {
-                    item {
+                    item(key = "self_chat_card") {
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -217,9 +254,9 @@ fun ContactsTabScreen(
                                 .clickable { onOpenSelfChat() }
                                 .testTag("message_yourself_item"),
                             shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                            )
+                            border = cardBorder,
+                            elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 2.dp),
+                            colors = CardDefaults.cardColors(containerColor = cardBg)
                         ) {
                             Row(
                                 modifier = Modifier
@@ -231,84 +268,48 @@ fun ContactsTabScreen(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary),
+                                        .background(VibeBlue),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.BookmarkBorder,
                                         contentDescription = "Message yourself",
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(24.dp)
+                                        tint = Color.White,
+                                        modifier = Modifier.size(23.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(14.dp))
+                                Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = if (currentUserDisplayName.isNotBlank()) "$currentUserDisplayName (You)" else "You",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
                                     Text(
-                                        text = "Message yourself • Notes, links & reminders 📝",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                FilledTonalButton(
-                                    onClick = onOpenSelfChat,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Chat,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Notes", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (onlineContacts.isNotEmpty() && selectedFilter == ContactFilterType.ALL && searchQuery.isBlank()) {
-                    item {
-                        Text(
-                            text = "Online Right Now",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                        )
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            contentPadding = PaddingValues(vertical = 6.dp)
-                        ) {
-                            items(onlineContacts, key = { "online_${it.id}" }) { contact ->
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier
-                                        .width(68.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable { onStartChatWithContact(contact) }
-                                        .padding(4.dp)
-                                ) {
-                                    VibeAvatar(
-                                        name = contact.displayName,
-                                        avatarColorHex = contact.avatarColor,
-                                        avatarUri = contact.avatarUri,
-                                        size = 52.dp,
-                                        isOnline = true,
-                                        showOnlineIndicator = true
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = contact.displayName.substringBefore(" "),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = if (currentUserDisplayName.isNotBlank()) "$currentUserDisplayName (You)" else "You",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = navyText,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Notes, links & reminders",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isDark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF5D7699),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = onOpenSelfChat,
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isDark) MaterialTheme.colorScheme.primaryContainer else Color(0xFFEAF3FF),
+                                        contentColor = VibeBlue
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(38.dp)
+                                ) {
+                                    Text(
+                                        text = "Notes",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
                                     )
                                 }
                             }
@@ -321,11 +322,10 @@ fun ContactsTabScreen(
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 24.dp),
+                                .padding(vertical = 18.dp),
                             shape = RoundedCornerShape(20.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                            )
+                            border = cardBorder,
+                            colors = CardDefaults.cardColors(containerColor = cardBg)
                         ) {
                             Column(
                                 modifier = Modifier
@@ -333,24 +333,34 @@ fun ContactsTabScreen(
                                     .padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Search,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(48.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(CircleShape)
+                                        .background(VibeBlue.copy(alpha = 0.1f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = null,
+                                        tint = VibeBlue,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Text(
                                     text = if (searchQuery.isNotBlank()) "No saved contacts matching \"$searchQuery\"" else "No Saved Contacts Yet",
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    color = navyText,
+                                    textAlign = TextAlign.Center
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = "To find someone on VibeChat, type their exact full username above and tap Search.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    textAlign = TextAlign.Center
                                 )
                             }
                         }
@@ -358,6 +368,7 @@ fun ContactsTabScreen(
                 }
 
                 items(contacts, key = { it.id }) { contact ->
+                    val isOnline = onlineUserIds.contains(contact.id) || contact.isOnline
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -365,12 +376,14 @@ fun ContactsTabScreen(
                             .clickable { selectedContactDetail = contact }
                             .testTag("contact_card_${contact.id}"),
                         shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        border = cardBorder,
+                        elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                        colors = CardDefaults.cardColors(containerColor = cardBg)
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             VibeAvatar(
@@ -378,51 +391,58 @@ fun ContactsTabScreen(
                                 avatarColorHex = contact.avatarColor,
                                 avatarUri = contact.avatarUri,
                                 size = 50.dp,
-                                isOnline = onlineUserIds.contains(contact.id) || contact.isOnline,
+                                isOnline = isOnline,
                                 showOnlineIndicator = true
                             )
-                            Spacer(modifier = Modifier.width(14.dp))
+                            Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = contact.displayName,
                                         style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.Bold,
+                                        color = navyText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (contact.isBlocked) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
                                             text = "Blocked",
                                             style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.error
                                         )
                                     }
                                 }
                                 Text(
-                                    text = "@${contact.username} • ${contact.statusText}",
+                                    text = "@${contact.username}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (isDark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF5D7699),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            IconButton(onClick = { onToggleFavorite(contact.id) }) {
-                                Icon(
-                                    imageVector = if (contact.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                    contentDescription = "Favorite contact",
-                                    tint = if (contact.isFavorite) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Spacer(modifier = Modifier.width(8.dp))
 
-                            IconButton(
+                            Button(
                                 onClick = { onStartChatWithContact(contact) },
-                                modifier = Modifier.testTag("message_contact_${contact.id}")
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = VibeBlue,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("message_contact_${contact.id}")
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Chat,
-                                    contentDescription = "Message ${contact.displayName}",
-                                    tint = MaterialTheme.colorScheme.primary
+                                Text(
+                                    text = "Chat",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
                         }
@@ -433,8 +453,8 @@ fun ContactsTabScreen(
 
         FloatingActionButton(
             onClick = { showAddContactDialog = true },
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
+            containerColor = VibeBlue,
+            contentColor = Color.White,
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -504,6 +524,7 @@ fun ContactsTabScreen(
                         onAddContact(name, handle, email, bio, colorHex)
                         showAddContactDialog = false
                     },
+                    colors = ButtonDefaults.buttonColors(containerColor = VibeBlue),
                     modifier = Modifier.testTag("confirm_add_contact_button")
                 ) {
                     Text("Save Contact")
@@ -519,7 +540,10 @@ fun ContactsTabScreen(
         AlertDialog(
             onDismissRequest = { selectedContactDetail = null },
             title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     VibeAvatar(
                         name = contact.displayName,
                         avatarColorHex = contact.avatarColor,
@@ -529,12 +553,22 @@ fun ContactsTabScreen(
                         showOnlineIndicator = true
                     )
                     Spacer(modifier = Modifier.width(12.dp))
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(contact.displayName, style = MaterialTheme.typography.titleLarge)
                         Text(
                             "@${contact.username}",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            color = VibeBlue
+                        )
+                    }
+                    IconButton(onClick = {
+                        onToggleFavorite(contact.id)
+                        selectedContactDetail = contact.copy(isFavorite = !contact.isFavorite)
+                    }) {
+                        Icon(
+                            imageVector = if (contact.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = "Favorite contact",
+                            tint = if (contact.isFavorite) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -559,11 +593,12 @@ fun ContactsTabScreen(
                     onClick = {
                         selectedContactDetail = null
                         onStartChatWithContact(contact)
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VibeBlue)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Message")
+                    Text("Chat")
                 }
             },
             dismissButton = {

@@ -78,6 +78,9 @@ class SupabaseRealtimeClient {
     private val _typingByRoom = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
     val typingByRoom: StateFlow<Map<String, Set<String>>> = _typingByRoom.asStateFlow()
 
+    private val _incomingCallSignals = MutableSharedFlow<CallSignal>(extraBufferCapacity = 64)
+    val incomingCallSignals: SharedFlow<CallSignal> = _incomingCallSignals.asSharedFlow()
+
     private fun buildWebSocketUrl(): String {
         val projectUrl = SupabaseClientManager.getProjectBaseUrl()
             .ifBlank { BuildConfig.SUPABASE_URL }
@@ -150,6 +153,22 @@ class SupabaseRealtimeClient {
             put("ref", nextRef())
         }
         ws.send(frame.toString())
+    }
+
+    fun sendCallSignal(signal: CallSignal): Boolean {
+        val ws = webSocket ?: return false
+        if (_connectionState.value != RealtimeConnectionState.CONNECTED) return false
+        val frame = JSONObject().apply {
+            put("topic", topic)
+            put("event", "broadcast")
+            put("payload", JSONObject().apply {
+                put("type", "broadcast")
+                put("event", "call_signal")
+                put("payload", signal.toJson())
+            })
+            put("ref", nextRef())
+        }
+        return ws.send(frame.toString())
     }
 
     private fun openSocket() {
@@ -276,8 +295,18 @@ class SupabaseRealtimeClient {
                 "postgres_changes" -> handlePostgresChange(payload)
                 "presence_state" -> handlePresenceState(payload)
                 "presence_diff" -> handlePresenceDiff(payload)
+                "broadcast" -> handleBroadcast(payload)
             }
         } catch (_: Exception) {
+        }
+    }
+
+    private fun handleBroadcast(payload: JSONObject) {
+        val broadcastEvent = payload.optString("event")
+        if (broadcastEvent != "call_signal") return
+        val inner = payload.optJSONObject("payload") ?: return
+        CallSignal.fromJson(inner)?.let { signal ->
+            _incomingCallSignals.tryEmit(signal)
         }
     }
 

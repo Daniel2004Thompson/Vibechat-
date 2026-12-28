@@ -548,7 +548,10 @@ object SupabaseChatService {
      * filters out hidden messages from chat_hidden, and strictly EXCLUDES any room
      * that has zero visible messages.
      */
-    suspend fun fetchVisibleRooms(currentUserId: String): Result<List<ChatRoomSummaryDto>> =
+    suspend fun fetchVisibleRooms(
+        currentUserId: String,
+        selfLabels: Set<String> = emptySet()
+    ): Result<List<ChatRoomSummaryDto>> =
         withContext(Dispatchers.IO) {
             if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
                 return@withContext Result.failure(Exception("Not signed in"))
@@ -572,7 +575,7 @@ object SupabaseChatService {
 
                 // Optional metadata lookups for rooms & peer members (never listing strangers!)
                 val roomMeta = fetchRoomNames(groupedByRoom.keys)
-                val peerInfoByRoom = fetchPeerInfoForRooms(groupedByRoom.keys, currentUserId)
+                val peerInfoByRoom = fetchPeerInfoForRooms(groupedByRoom.keys, currentUserId, groupedByRoom)
 
                 val summaries = groupedByRoom.mapNotNull { (roomId, msgs) ->
                     val nonEmpty = msgs.filter { !it.isDeleted || it.body.isNotBlank() }
@@ -581,13 +584,28 @@ object SupabaseChatService {
                     val latest = nonEmpty.maxByOrNull { it.createdAtMillis } ?: return@mapNotNull null
                     val peer = peerInfoByRoom[roomId]
                     val meta = roomMeta[roomId]
-                    val displayName = meta?.first?.takeIf { it.isNotBlank() }
-                        ?: peer?.displayName?.takeIf { it.isNotBlank() }
-                        ?: peer?.username?.let { "@$it" }
-                        ?: "Chat"
                     val isGroup = meta?.second ?: false
+                    val normalizedSelfLabels = selfLabels
+                        .map { it.trim().removePrefix("@").lowercase() }
+                        .filter { it.isNotBlank() }
+                        .toSet()
+                    val peerLabel = peer?.displayName
+                        ?.takeIf { it.isNotBlank() && !it.equals("Chat", ignoreCase = true) }
+                        ?: peer?.username?.takeIf { it.isNotBlank() }
+                    val safeRoomMetaName = meta?.first
+                        ?.takeIf {
+                            it.isNotBlank() &&
+                                (isGroup || !normalizedSelfLabels.contains(it.trim().removePrefix("@").lowercase()))
+                        }
+                    val displayName = if (isGroup) {
+                        safeRoomMetaName ?: peerLabel ?: "Group Chat"
+                    } else {
+                        // For 1-on-1 DMs, ALWAYS prefer the other participant's name and never show self
+                        peerLabel ?: safeRoomMetaName ?: "Chat"
+                    }
+                    val selfIds = collectSelfUserIds(currentUserId)
                     val unread = nonEmpty.count {
-                        it.senderId != currentUserId && it.deliveryStatus != "READ" && !it.isDeleted
+                        !selfIds.contains(it.senderId.lowercase()) && it.deliveryStatus != "READ" && !it.isDeleted
                     }
 
                     ChatRoomSummaryDto(
@@ -611,6 +629,15 @@ object SupabaseChatService {
                 Result.failure(e)
             }
         }
+
+    private fun collectSelfUserIds(currentUserId: String): Set<String> {
+        val ids = mutableSetOf<String>()
+        if (currentUserId.isNotBlank()) ids.add(currentUserId.trim().lowercase())
+        val jwtSub = SupabaseClientManager.currentAccessToken
+            ?.let { com.example.util.GoogleAuthManager.extractClaimsFromJwt(it)?.userId }
+        if (!jwtSub.isNullOrBlank()) ids.add(jwtSub.trim().lowercase())
+        return ids
+    }
 
     private fun fetchRoomNames(roomIds: Set<String>): Map<String, Pair<String?, Boolean>> {
         if (roomIds.isEmpty()) return emptyMap()
@@ -636,20 +663,37 @@ object SupabaseChatService {
         }
     }
 
-    private fun fetchPeerInfoForRooms(roomIds: Set<String>, currentUserId: String): Map<String, ChatProfileDto> {
+    private fun fetchPeerInfoForRooms(
+        roomIds: Set<String>,
+        currentUserId: String,
+        messagesByRoom: Map<String, List<ChatMessageRowDto>> = emptyMap()
+    ): Map<String, ChatProfileDto> {
         if (roomIds.isEmpty()) return emptyMap()
+        val selfIds = collectSelfUserIds(currentUserId)
         return try {
+            val peerIdByRoom = mutableMapOf<String, String>()
             val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
             val (code, body) = execute(buildRequest("/rest/v1/chat_members?room_id=in.($inList)&select=*"))
-            if (code !in 200..299) return emptyMap()
-            val arr = JSONArray(body.ifBlank { "[]" })
-            val peerIdByRoom = mutableMapOf<String, String>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val roomId = obj.optString("room_id")
-                val memberId = obj.optString("user_id").ifBlank { obj.optString("member_id") }
-                if (roomId.isNotBlank() && memberId.isNotBlank() && memberId != currentUserId) {
-                    peerIdByRoom[roomId] = memberId
+            if (code in 200..299) {
+                val arr = JSONArray(body.ifBlank { "[]" })
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val roomId = obj.optString("room_id")
+                    val memberId = obj.optString("user_id").ifBlank { obj.optString("member_id") }
+                    if (roomId.isNotBlank() && memberId.isNotBlank() && !selfIds.contains(memberId.trim().lowercase())) {
+                        peerIdByRoom[roomId] = memberId
+                    }
+                }
+            }
+            // Fallback: if chat_members RLS omitted peer row, infer peer from non-self message senders in the room
+            for (roomId in roomIds) {
+                if (!peerIdByRoom.containsKey(roomId)) {
+                    val senderPeer = messagesByRoom[roomId]
+                        ?.firstOrNull { it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase()) }
+                        ?.senderId
+                    if (!senderPeer.isNullOrBlank()) {
+                        peerIdByRoom[roomId] = senderPeer
+                    }
                 }
             }
             val uniquePeerIds = peerIdByRoom.values.toSet()
@@ -676,7 +720,7 @@ object SupabaseChatService {
                 val uname = obj.optString("username").takeIf { it.isNotBlank() && it != "null" }
                 val dName = obj.optString("display_name")
                     .ifBlank { obj.optString("full_name") }
-                    .ifBlank { uname?.let { "@$it" } ?: "Chat" }
+                    .ifBlank { uname ?: "Chat" }
                 val avatar = obj.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" }
                 profileMap[pid] = ChatProfileDto(id = pid, username = uname, displayName = dName, avatarUrl = avatar)
             }

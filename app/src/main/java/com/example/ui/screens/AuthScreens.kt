@@ -99,7 +99,9 @@ import com.example.ui.theme.VibePlaceholder
 import com.example.ui.theme.VibeSlateText
 import com.example.util.GoogleAuthManager
 import com.example.util.GoogleSignInResult
+import com.example.util.OAuthLaunchCheck
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class AuthStep {
     SIGN_IN,
@@ -128,13 +130,21 @@ fun AuthFlowScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showGoogleChooserScreen by rememberSaveable { mutableStateOf(false) }
+    var googleAuthMode by rememberSaveable { mutableStateOf(GoogleAuthMode.SIGN_IN) }
+    var autoLaunchedPickerForEmpty by rememberSaveable { mutableStateOf(false) }
     var isLaunchingGoogleOAuth by remember { mutableStateOf(false) }
+    var awaitingBrowserOAuthReturn by remember { mutableStateOf(false) }
+    var showRedirectSetupHelp by remember { mutableStateOf(false) }
     var googleAuthError by remember { mutableStateOf<String?>(null) }
     var accountRefreshTrigger by remember { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                if (awaitingBrowserOAuthReturn) {
+                    awaitingBrowserOAuthReturn = false
+                    showRedirectSetupHelp = true
+                }
                 isLaunchingGoogleOAuth = false
                 accountRefreshTrigger++
             }
@@ -145,12 +155,24 @@ fun AuthFlowScreen(
 
     val startOfficialGoogleOAuth: (String?) -> Unit = { loginHint ->
         googleAuthError = null
+        showRedirectSetupHelp = false
         isLaunchingGoogleOAuth = true
-        try {
-            GoogleAuthManager.launchGoogleOAuthWeb(context, loginHint = loginHint)
-        } catch (_: Exception) {
-            isLaunchingGoogleOAuth = false
-            googleAuthError = "No browser app found to complete Google sign-in securely. Please enable or install a browser and try again."
+        coroutineScope.launch {
+            val check = GoogleAuthManager.checkOAuthRedirectHealth(loginHint)
+            if (check is OAuthLaunchCheck.BlockedLegacyRedirect) {
+                isLaunchingGoogleOAuth = false
+                showRedirectSetupHelp = true
+                googleAuthError = "Blocked redirect to stopped legacy link (${check.blockedHost}). Update your Supabase redirect URL below."
+                return@launch
+            }
+            try {
+                awaitingBrowserOAuthReturn = true
+                GoogleAuthManager.launchGoogleOAuthWeb(context, loginHint = loginHint)
+            } catch (_: Exception) {
+                awaitingBrowserOAuthReturn = false
+                isLaunchingGoogleOAuth = false
+                googleAuthError = "No browser app found to complete Google sign-in securely. Please enable or install a browser and try again."
+            }
         }
     }
 
@@ -168,8 +190,10 @@ fun AuthFlowScreen(
         }
     }
 
-    val handleGoogleClick = {
+    val openGoogleAuth: (GoogleAuthMode) -> Unit = { mode ->
+        googleAuthMode = mode
         googleAuthError = null
+        showRedirectSetupHelp = false
         GoogleAuthManager.launchGoogleSignIn(
             context = context,
             scope = coroutineScope,
@@ -281,7 +305,7 @@ fun AuthFlowScreen(
                             resetEmail = if (loginIdentifier.contains("@")) loginIdentifier.trim() else ""
                             step = AuthStep.FORGOT_PASSWORD
                         },
-                        onGoogleClick = handleGoogleClick,
+                        onGoogleClick = { openGoogleAuth(GoogleAuthMode.SIGN_IN) },
                         onGoToSignUp = {
                             password = ""
                             confirmPassword = ""
@@ -332,7 +356,7 @@ fun AuthFlowScreen(
                                 }
                             }
                         },
-                        onGoogleClick = handleGoogleClick,
+                        onGoogleClick = { openGoogleAuth(GoogleAuthMode.SIGN_UP) },
                         onGoToSignIn = { step = AuthStep.SIGN_IN }
                     )
                 }
@@ -435,30 +459,42 @@ fun AuthFlowScreen(
             val deviceAccounts = remember(context, accountRefreshTrigger, showGoogleChooserScreen) {
                 GoogleAuthManager.getVisibleDeviceGoogleAccounts(context)
             }
+            val openDeviceAccountPicker: () -> Unit = {
+                googleAuthError = null
+                try {
+                    val pickerIntent = GoogleAuthManager.createGoogleAccountPickerIntent(context)
+                    if (pickerIntent.resolveActivity(context.packageManager) != null) {
+                        accountChooserLauncher.launch(pickerIntent)
+                    }
+                } catch (_: Exception) {
+                    // Stay safely on VibeChat's GoogleAccountChooserScreen when OS picker is unavailable
+                }
+            }
+            LaunchedEffect(showGoogleChooserScreen) {
+                if (showGoogleChooserScreen && deviceAccounts.isEmpty() && !autoLaunchedPickerForEmpty) {
+                    autoLaunchedPickerForEmpty = true
+                    openDeviceAccountPicker()
+                }
+            }
             GoogleAccountChooserScreen(
                 accounts = deviceAccounts,
                 isLoading = isLoading || isLaunchingGoogleOAuth,
                 errorMessage = googleAuthError,
+                authMode = googleAuthMode,
+                showRedirectSetupHelp = showRedirectSetupHelp,
                 onAccountSelected = { account ->
                     startOfficialGoogleOAuth(account.email)
                 },
+                onPickDeviceAccount = openDeviceAccountPicker,
                 onUseAnotherAccount = {
-                    googleAuthError = null
-                    try {
-                        isLaunchingGoogleOAuth = true
-                        GoogleAuthManager.launchGoogleOAuthWeb(context, loginHint = null)
-                    } catch (_: Exception) {
-                        isLaunchingGoogleOAuth = false
-                        try {
-                            accountChooserLauncher.launch(GoogleAuthManager.createGoogleAccountPickerIntent(context))
-                        } catch (_: Exception) {
-                            googleAuthError = "No browser or Google account picker available to continue."
-                        }
-                    }
+                    startOfficialGoogleOAuth(null)
                 },
                 onClose = {
                     showGoogleChooserScreen = false
+                    autoLaunchedPickerForEmpty = false
                     isLaunchingGoogleOAuth = false
+                    awaitingBrowserOAuthReturn = false
+                    showRedirectSetupHelp = false
                     googleAuthError = null
                 }
             )
@@ -686,7 +722,8 @@ private fun SignInWelcomeBackView(
                     VibeGoogleButton(
                         onClick = onGoogleClick,
                         enabled = !isLoading,
-                        text = "Continue with Google"
+                        text = "Sign in with Google",
+                        testTag = "google_signin_button"
                     )
 
                     Spacer(modifier = Modifier.height(18.dp))
@@ -883,7 +920,8 @@ private fun CreateAccountView(
                 VibeGoogleButton(
                     onClick = onGoogleClick,
                     enabled = !isLoading,
-                    text = "Continue with Google"
+                    text = "Sign up with Google",
+                    testTag = "google_signup_button"
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))

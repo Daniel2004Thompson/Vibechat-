@@ -10,6 +10,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.ui.screens.AuthFlowScreen
 import com.example.ui.screens.GoogleAccountChooserScreen
+import com.example.ui.screens.GoogleAuthMode
 import com.example.ui.theme.VibeChatTheme
 import com.example.util.DeviceGoogleAccount
 import com.example.util.GoogleAuthManager
@@ -63,6 +64,7 @@ class GoogleAccountChooserTest {
 
         composeTestRule.onNodeWithTag("google_account_chooser_screen").assertIsDisplayed()
         composeTestRule.onNodeWithTag("google_chooser_vibechat_logo").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("google_chooser_app_icon").assertIsDisplayed()
         composeTestRule.onNodeWithTag("google_chooser_google_branding").assertIsDisplayed()
         composeTestRule.onNodeWithText("Choose an account").assertIsDisplayed()
         composeTestRule.onNodeWithText("to continue to VibeChat").assertIsDisplayed()
@@ -161,5 +163,60 @@ class GoogleAccountChooserTest {
         composeTestRule.onNodeWithTag("google_chooser_close_button").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Welcome Back").assertIsDisplayed()
+    }
+
+    @Test
+    fun `empty accounts chooser shows choose from this phone option and fires callback`() {
+        var pickDeviceClicked = false
+        composeTestRule.setContent {
+            VibeChatTheme(darkTheme = false) {
+                GoogleAccountChooserScreen(
+                    accounts = emptyList(),
+                    isLoading = false,
+                    errorMessage = null,
+                    onAccountSelected = {},
+                    onUseAnotherAccount = {},
+                    onClose = {},
+                    onPickDeviceAccount = { pickDeviceClicked = true }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("google_pick_device_account").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Choose Google account on this phone").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("google_pick_device_account").performClick()
+        assertTrue(pickDeviceClicked)
+    }
+
+    @Test
+    fun `legacy replit redirect host detector catches replit links and allows valid oauth urls`() {
+        assertEquals("replit.dev", GoogleAuthManager.findBlockedLegacyHost("https://2e.expo.janeway.replit.dev"))
+        assertEquals("replit.app", GoogleAuthManager.findBlockedLegacyHost("https://my-app.replit.app/callback"))
+        assertEquals("replit.co", GoogleAuthManager.findBlockedLegacyHost("https://demo.repl.replit.co"))
+        assertNull(GoogleAuthManager.findBlockedLegacyHost("https://accounts.google.com/o/oauth2/v2/auth"))
+        assertNull(GoogleAuthManager.findBlockedLegacyHost("vibechat://auth-callback#access_token=abc"))
+    }
+
+    @Test
+    fun `signup mode renders sign up with google badge and redirect setup helper card`() {
+        composeTestRule.setContent {
+            VibeChatTheme(darkTheme = false) {
+                GoogleAccountChooserScreen(
+                    accounts = emptyList(),
+                    isLoading = false,
+                    errorMessage = null,
+                    authMode = GoogleAuthMode.SIGN_UP,
+                    showRedirectSetupHelp = true,
+                    onAccountSelected = {},
+                    onUseAnotherAccount = {},
+                    onClose = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("Sign up with Google").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("oauth_redirect_setup_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("vibechat://auth-callback").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("copy_oauth_redirect_button").assertIsDisplayed()
     }
 }

@@ -121,6 +121,12 @@ interface VibeChatDao {
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun clearMessagesForConversation(conversationId: String)
 
+    @Query("DELETE FROM conversations")
+    suspend fun clearAllConversations()
+
+    @Query("DELETE FROM messages")
+    suspend fun clearAllMessages()
+
     // --- Status Stories ---
     @Query("SELECT * FROM status_stories WHERE expiresAtMillis > :nowMillis ORDER BY createdAtMillis DESC")
     fun observeActiveStatusStories(nowMillis: Long): Flow<List<StatusStoryEntity>>

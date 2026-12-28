@@ -654,6 +654,54 @@ fun VibeChatThreadBackground(
 }
 
 /**
+ * Clean white to soft ice-blue backdrop with subtle bottom wave accents used across main tabs.
+ */
+@Composable
+fun VibeMainScreenBackdrop(
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        if (isDark) {
+            drawRect(color = Color(0xFF081426))
+            val bottom = Path().apply {
+                moveTo(0f, h * 0.84f)
+                cubicTo(w * 0.35f, h * 0.78f, w * 0.70f, h * 0.90f, w, h * 0.82f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(bottom, color = Color(0xFF0F264A).copy(alpha = 0.55f))
+        } else {
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFFFFFFFF), Color(0xFFF6FAFF), Color(0xFFEFF6FF))
+                )
+            )
+            val backWave = Path().apply {
+                moveTo(0f, h * 0.86f)
+                cubicTo(w * 0.28f, h * 0.80f, w * 0.62f, h * 0.91f, w, h * 0.84f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(backWave, color = Color(0xFFDCEBFF).copy(alpha = 0.52f))
+
+            val frontWave = Path().apply {
+                moveTo(0f, h * 0.92f)
+                cubicTo(w * 0.32f, h * 0.87f, w * 0.68f, h * 0.95f, w, h * 0.90f)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(frontWave, color = Color(0xFFCDE3FF).copy(alpha = 0.42f))
+        }
+    }
+}
+
+/**
  * Clean outlined input field matching all 4 reference screens.
  */
 @Composable
@@ -801,7 +849,8 @@ fun VibeGoogleButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    text: String = "Continue with Google"
+    text: String = "Sign in with Google",
+    testTag: String = "google_signin_button"
 ) {
     OutlinedButton(
         onClick = onClick,
@@ -809,7 +858,7 @@ fun VibeGoogleButton(
         modifier = modifier
             .fillMaxWidth()
             .height(50.dp)
-            .testTag("google_signin_button"),
+            .testTag(testTag),
         shape = RoundedCornerShape(12.dp),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = Color.White,

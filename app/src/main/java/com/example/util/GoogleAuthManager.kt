@@ -18,10 +18,14 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
+import com.example.BuildConfig
 import com.example.data.remote.SupabaseClientManager
 import com.google.android.gms.common.AccountPicker
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
@@ -65,10 +69,28 @@ data class DeviceGoogleAccount(
     val avatarUrl: String? = null
 )
 
+sealed class OAuthLaunchCheck {
+    data object Ready : OAuthLaunchCheck()
+    data class BlockedLegacyRedirect(val blockedHost: String) : OAuthLaunchCheck()
+}
+
 object GoogleAuthManager {
     private const val TAG = "GoogleAuthManager"
+    const val OAUTH_REDIRECT_SCHEME = "vibechat"
+    const val OAUTH_REDIRECT_HOST = "auth-callback"
+    const val OAUTH_REDIRECT_URI = "$OAUTH_REDIRECT_SCHEME://$OAUTH_REDIRECT_HOST"
     private const val PREFS_NAME = "vibechat_device_google_accounts"
     private const val KEY_ACCOUNTS_SET = "saved_google_accounts"
+    private val LEGACY_BLOCKED_HOSTS = listOf("replit.dev", "replit.app", "replit.co")
+
+    private val redirectCheckClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val EMAIL_AUTHENTICATOR_KEYWORDS = listOf(
         "mail", "imap", "pop", "smtp", "exchange", "outlook",
@@ -284,20 +306,56 @@ object GoogleAuthManager {
     }
 
     /**
+     * Detects stale legacy Replit preview hosts inside an OAuth redirect URL so the app
+     * never silently traps the user on a stopped Replit error page.
+     */
+    fun findBlockedLegacyHost(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val lower = url.lowercase()
+        return LEGACY_BLOCKED_HOSTS.firstOrNull { lower.contains(it) }
+    }
+
+    /**
      * Builds the official Supabase Google OAuth 2.0 authorization URI with prompt=select_account
      * and optional login_hint for a chosen device account.
      */
     fun buildGoogleOAuthUri(loginHint: String? = null): Uri {
         val baseUrl = SupabaseClientManager.getProjectBaseUrl()
+            .ifBlank { BuildConfig.SUPABASE_URL }
+            .trimEnd('/')
         val builder = Uri.parse("$baseUrl/auth/v1/authorize").buildUpon()
             .appendQueryParameter("provider", "google")
-            .appendQueryParameter("redirect_to", "vibechat://auth-callback")
+            .appendQueryParameter("redirect_to", OAUTH_REDIRECT_URI)
             .appendQueryParameter("prompt", "select_account")
         val cleanHint = loginHint?.trim()?.takeIf { it.isNotBlank() }
         if (cleanHint != null) {
             builder.appendQueryParameter("login_hint", cleanHint)
         }
         return builder.build()
+    }
+
+    /**
+     * Performs a quick non-following pre-flight check on Supabase's /auth/v1/authorize endpoint.
+     * Catches server-side redirects pointing to stopped legacy Replit preview links before opening Chrome.
+     */
+    suspend fun checkOAuthRedirectHealth(loginHint: String? = null): OAuthLaunchCheck = withContext(Dispatchers.IO) {
+        try {
+            val oauthUrl = buildGoogleOAuthUri(loginHint).toString()
+            val request = Request.Builder()
+                .url(oauthUrl)
+                .get()
+                .build()
+            redirectCheckClient.newCall(request).execute().use { response ->
+                val location = response.header("Location").orEmpty()
+                val blocked = findBlockedLegacyHost(location)
+                if (blocked != null) {
+                    return@withContext OAuthLaunchCheck.BlockedLegacyRedirect(blocked)
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "OAuth pre-flight skipped: ${e.message}")
+        }
+        OAuthLaunchCheck.Ready
     }
 
     /**
@@ -345,8 +403,8 @@ object GoogleAuthManager {
 
     fun parseOAuthCallbackUri(uri: Uri?): OAuthCallbackResult? {
         if (uri == null) return null
-        if (!uri.scheme.equals("vibechat", ignoreCase = true) ||
-            !uri.host.equals("auth-callback", ignoreCase = true)
+        if (!uri.scheme.equals(OAUTH_REDIRECT_SCHEME, ignoreCase = true) ||
+            !uri.host.equals(OAUTH_REDIRECT_HOST, ignoreCase = true)
         ) {
             return null
         }
@@ -402,6 +460,16 @@ object GoogleAuthManager {
         return prefix.isNotEmpty() && prefix.all { it.isDigit() }
     }
 
+    fun resolveWebClientId(context: Context): String {
+        val fromRes = try {
+            val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+            if (resId != 0) context.getString(resId).trim() else ""
+        } catch (_: Exception) {
+            ""
+        }
+        return if (hasValidWebClientId(fromRes)) fromRes else ""
+    }
+
     fun launchGoogleSignIn(
         context: Context,
         scope: CoroutineScope,
@@ -414,15 +482,10 @@ object GoogleAuthManager {
             return
         }
 
-        val serverClientId = try {
-            val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
-            if (resId != 0) context.getString(resId) else ""
-        } catch (_: Exception) {
-            ""
-        }
+        val serverClientId = resolveWebClientId(context)
 
         if (!hasValidWebClientId(serverClientId)) {
-            Log.i(TAG, "Web client ID not present, launching Google Chooser")
+            Log.i(TAG, "Valid Google Web Client ID not configured, opening VibeChat Google Account Chooser")
             scope.launch(Dispatchers.Main) {
                 onFallbackToChooser()
             }

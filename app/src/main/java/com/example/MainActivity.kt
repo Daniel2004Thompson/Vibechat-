@@ -13,16 +13,23 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,12 +44,12 @@ import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,6 +61,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -76,7 +86,9 @@ import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.StatusStoryViewerScreen
 import com.example.ui.screens.StatusTabScreen
 import com.example.ui.theme.ChatAccentTheme
+import com.example.ui.theme.VibeBlue
 import com.example.ui.theme.VibeChatTheme
+import com.example.ui.theme.VibeNavy
 import com.example.ui.viewmodel.GroupedStatusUser
 import com.example.ui.viewmodel.VibeChatViewModel
 
@@ -179,6 +191,7 @@ fun VibeChatRootApp(
     val rewriteState by viewModel.rewriteState.collectAsStateWithLifecycle()
     val translateState by viewModel.translateState.collectAsStateWithLifecycle()
     val addWordState by viewModel.addWordState.collectAsStateWithLifecycle()
+    val callState by viewModel.callState.collectAsStateWithLifecycle()
 
     val isSystemDark = isSystemInDarkTheme()
     val useDarkTheme = when (session.darkMode) {
@@ -258,19 +271,29 @@ fun VibeChatRootApp(
                             if (activeConversation == null || activeConversation?.isGroup == true) null
                             else {
                                 activeConversation?.participantIds()?.firstOrNull {
-                                    it != session.userId &&
+                                    !it.equals(session.userId, ignoreCase = true) &&
                                         !it.equals(session.email, ignoreCase = true) &&
                                         !it.equals(myCanonical, ignoreCase = true)
                                 }
                             }
                         }
-                        val otherContact = remember(activeConversation, allContacts, otherId) {
+                        val otherContact = remember(activeConversation, allContacts, otherId, session.userId, session.email, session.username, myCanonical) {
                             if (activeConversation == null || activeConversation?.isGroup == true) null
                             else {
-                                allContacts.firstOrNull {
-                                    it.id == otherId ||
-                                        it.email.equals(otherId, ignoreCase = true) ||
-                                        it.displayName.equals(activeConversation?.name, ignoreCase = true)
+                                allContacts.filterNot { c ->
+                                    c.id.equals(session.userId, ignoreCase = true) ||
+                                        c.id.equals(myCanonical, ignoreCase = true) ||
+                                        (session.email.isNotBlank() && c.email.equals(session.email, ignoreCase = true)) ||
+                                        (session.username.isNotBlank() && c.username.equals(session.username.removePrefix("@"), ignoreCase = true))
+                                }.firstOrNull { c ->
+                                    (otherId != null && (
+                                        c.id.equals(otherId, ignoreCase = true) ||
+                                            c.email.equals(otherId, ignoreCase = true) ||
+                                            c.username.equals(otherId, ignoreCase = true)
+                                        )) ||
+                                        (activeConversation?.name?.isNotBlank() == true &&
+                                            (c.displayName.equals(activeConversation?.name, ignoreCase = true) ||
+                                                c.username.equals(activeConversation?.name?.removePrefix("@"), ignoreCase = true)))
                                 }
                             }
                         }
@@ -346,7 +369,35 @@ fun VibeChatRootApp(
                             },
                             onClearTranslation = viewModel::clearTranslation,
                             onDismissSmartReplies = viewModel::dismissSmartReplies,
-                            onDismissSpellCheck = viewModel::clearSpellCheck
+                            onDismissSpellCheck = viewModel::clearSpellCheck,
+                            onStartVoiceCall = {
+                                val targetId = resolvedPeerId.orEmpty()
+                                val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
+                                val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
+                                val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
+                                viewModel.startOutgoingCall(
+                                    roomId = roomId.orEmpty(),
+                                    peerUserId = targetId,
+                                    peerName = peerName,
+                                    peerAvatarColor = peerColor,
+                                    peerAvatarUri = peerAvatar,
+                                    isVideo = false
+                                )
+                            },
+                            onStartVideoCall = {
+                                val targetId = resolvedPeerId.orEmpty()
+                                val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
+                                val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
+                                val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
+                                viewModel.startOutgoingCall(
+                                    roomId = roomId.orEmpty(),
+                                    peerUserId = targetId,
+                                    peerName = peerName,
+                                    peerAvatarColor = peerColor,
+                                    peerAvatarUri = peerAvatar,
+                                    isVideo = true
+                                )
+                            }
                         )
                     }
 
@@ -460,47 +511,86 @@ fun VibeChatRootApp(
                     OverlayRoute.NONE -> {
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val isWideScreen = maxWidth >= 640.dp
+                            val isDarkNav = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                            val navBg = if (isDarkNav) MaterialTheme.colorScheme.surface else Color.White
+                            val inactiveNavColor = if (isDarkNav) MaterialTheme.colorScheme.onSurfaceVariant else VibeNavy
+                            val navDivider = if (isDarkNav) MaterialTheme.colorScheme.outline.copy(alpha = 0.25f) else Color(0xFFE2ECFA)
 
                             Scaffold(
                                 contentWindowInsets = WindowInsets.safeDrawing,
                                 bottomBar = {
                                     if (!isWideScreen) {
-                                        NavigationBar(
-                                            containerColor = MaterialTheme.colorScheme.surface,
-                                            tonalElevation = 0.dp
+                                        Surface(
+                                            color = navBg,
+                                            tonalElevation = 0.dp,
+                                            shadowElevation = 6.dp
                                         ) {
-                                            MainTab.entries.forEach { tab ->
-                                                val isSelected = selectedTab == tab
-                                                val badgeCount = when (tab) {
-                                                    MainTab.CHATS -> totalUnreadChats
-                                                    MainTab.STATUS -> unviewedStatusCount
-                                                    else -> 0
-                                                }
-                                                NavigationBarItem(
-                                                    selected = isSelected,
-                                                    onClick = { selectedTab = tab },
-                                                    icon = {
-                                                        BadgedBox(
-                                                            badge = {
-                                                                if (badgeCount > 0) {
-                                                                    Badge { Text(badgeCount.toString()) }
-                                                                }
-                                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .navigationBarsPadding()
+                                            ) {
+                                                HorizontalDivider(color = navDivider, thickness = 1.dp)
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(66.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    MainTab.entries.forEach { tab ->
+                                                        val isSelected = selectedTab == tab
+                                                        val badgeCount = when (tab) {
+                                                            MainTab.CHATS -> totalUnreadChats
+                                                            MainTab.STATUS -> unviewedStatusCount
+                                                            else -> 0
+                                                        }
+                                                        val tint = if (isSelected) VibeBlue else inactiveNavColor
+                                                        Column(
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .height(66.dp)
+                                                                .clickable { selectedTab = tab }
+                                                                .testTag(tab.testTag),
+                                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                                            verticalArrangement = Arrangement.Center
                                                         ) {
-                                                            Icon(
-                                                                imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
-                                                                contentDescription = tab.label
+                                                            BadgedBox(
+                                                                badge = {
+                                                                    if (badgeCount > 0) {
+                                                                        Badge(
+                                                                            containerColor = Color(0xFFEF4444),
+                                                                            contentColor = Color.White
+                                                                        ) {
+                                                                            Text(badgeCount.toString())
+                                                                        }
+                                                                    }
+                                                                }
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                                                                    contentDescription = tab.label,
+                                                                    tint = tint,
+                                                                    modifier = Modifier.size(24.dp)
+                                                                )
+                                                            }
+                                                            Spacer(modifier = Modifier.height(3.dp))
+                                                            Text(
+                                                                text = tab.label,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                                color = tint
+                                                            )
+                                                            Spacer(modifier = Modifier.height(4.dp))
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .width(44.dp)
+                                                                    .height(3.dp)
+                                                                    .clip(RoundedCornerShape(50))
+                                                                    .background(if (isSelected) VibeBlue else Color.Transparent)
                                                             )
                                                         }
-                                                    },
-                                                    label = {
-                                                        Text(
-                                                            text = tab.label,
-                                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                                        )
-                                                    },
-                                                    modifier = Modifier.testTag(tab.testTag)
-                                                )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -512,7 +602,9 @@ fun VibeChatRootApp(
                                         .padding(innerPadding)
                                 ) {
                                     if (isWideScreen) {
-                                        NavigationRail {
+                                        NavigationRail(
+                                            containerColor = navBg
+                                        ) {
                                             MainTab.entries.forEach { tab ->
                                                 val isSelected = selectedTab == tab
                                                 val badgeCount = when (tab) {
@@ -527,7 +619,10 @@ fun VibeChatRootApp(
                                                         BadgedBox(
                                                             badge = {
                                                                 if (badgeCount > 0) {
-                                                                    Badge { Text(badgeCount.toString()) }
+                                                                    Badge(
+                                                                        containerColor = Color(0xFFEF4444),
+                                                                        contentColor = Color.White
+                                                                    ) { Text(badgeCount.toString()) }
                                                                 }
                                                             }
                                                         ) {
@@ -537,7 +632,19 @@ fun VibeChatRootApp(
                                                             )
                                                         }
                                                     },
-                                                    label = { Text(tab.label) },
+                                                    label = {
+                                                        Text(
+                                                            text = tab.label,
+                                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                                        )
+                                                    },
+                                                    colors = NavigationRailItemDefaults.colors(
+                                                        selectedIconColor = VibeBlue,
+                                                        selectedTextColor = VibeBlue,
+                                                        indicatorColor = VibeBlue.copy(alpha = 0.12f),
+                                                        unselectedIconColor = inactiveNavColor,
+                                                        unselectedTextColor = inactiveNavColor
+                                                    ),
                                                     modifier = Modifier.testTag(tab.testTag)
                                                 )
                                             }
@@ -647,6 +754,8 @@ fun VibeChatRootApp(
                                                     vaultConfig = vaultConfig,
                                                     starredMessages = starredMessages,
                                                     isSyncingCloud = isSyncingCloud,
+                                                    allContacts = allContacts,
+                                                    onToggleBlockContact = viewModel::toggleBlockContact,
                                                     onUpdateProfile = viewModel::updateProfile,
                                                     onSaveVaultConfig = viewModel::saveHardwareVaultConfig,
                                                     onClearVaultConfig = viewModel::clearHardwareVaultConfig,
@@ -655,6 +764,8 @@ fun VibeChatRootApp(
                                                     onSetReadReceipts = viewModel::setReadReceipts,
                                                     onSetOnlineStatus = viewModel::setOnlineStatusVisible,
                                                     onSetNotifications = viewModel::setNotificationsEnabled,
+                                                    onSetGroupNotifications = viewModel::setGroupNotificationsEnabled,
+                                                    onSetCallNotifications = viewModel::setCallNotificationsEnabled,
                                                     onSetVibration = viewModel::setVibrationEnabled,
                                                     onSyncSupabase = viewModel::syncWithSupabaseCloud,
                                                     onOpenChangeEmail = { overlayRoute = OverlayRoute.CHANGE_EMAIL },
@@ -676,6 +787,21 @@ fun VibeChatRootApp(
                         onSubmitUsername = viewModel::submitRequiredUsername
                     )
                 }
+            }
+
+            // Full-screen WebRTC Voice & Video Call Overlay (visible over all tabs)
+            if (callState.phase != com.example.ui.screens.CallPhase.IDLE) {
+                com.example.ui.screens.CallScreen(
+                    state = callState,
+                    webRtcCallManager = viewModel.webRtcCallManager,
+                    onAcceptCall = viewModel::acceptIncomingCall,
+                    onDeclineCall = viewModel::declineIncomingCall,
+                    onEndCall = { viewModel.endActiveCall() },
+                    onToggleMute = viewModel::toggleCallMute,
+                    onToggleSpeaker = viewModel::toggleCallSpeaker,
+                    onToggleCamera = viewModel::toggleCallCamera,
+                    onSwitchCamera = viewModel::switchCallCamera
+                )
             }
 
             // Floating Banner Toast

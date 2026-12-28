@@ -15,5 +15,6 @@
     <string name="new_status">New Status</string>
     <string name="cloud_connected">Cloud Service Connected</string>
     <string name="sign_in_with_google">Sign in with Google</string>
-    <string name="default_web_client_id">93a33667-e7d8-4cc3-85b6-c89a7401fa90.apps.googleusercontent.com</string>
+    <string name="sign_up_with_google">Sign up with Google</string>
+    <string name="default_web_client_id" />
 </resources>

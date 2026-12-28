@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,44 +26,39 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DoneAll
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Vibration
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.BrightnessAuto
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MailOutline
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.layout.ContentScale
-import com.example.BuildConfig
-import com.example.R
-import com.example.ui.components.VibeChatAppIconImage
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Vibration
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +66,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -77,18 +78,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
+import com.example.R
 import com.example.data.local.MessageEntity
+import com.example.data.local.UserProfileEntity
 import com.example.data.remote.SupabaseClientManager
 import com.example.data.repository.UserSessionPrefs
 import com.example.ui.components.VibeAvatar
+import com.example.ui.components.VibeChatAppIconImage
+import com.example.ui.components.VibeMainScreenBackdrop
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.AvatarColors
 import com.example.ui.theme.ChatAccentTheme
+import com.example.ui.theme.VibeBlue
+import com.example.ui.theme.VibeNavy
 import com.example.util.DateUtils
 import com.example.util.HardwareVaultManager
 
@@ -98,6 +109,8 @@ fun SettingsTabScreen(
     vaultConfig: HardwareVaultManager.VaultConfig,
     starredMessages: List<MessageEntity>,
     isSyncingCloud: Boolean,
+    allContacts: List<UserProfileEntity> = emptyList(),
+    onToggleBlockContact: (String) -> Unit = {},
     onUpdateProfile: (String, String, String, String, String, String?) -> Unit,
     onSaveVaultConfig: (String, String, String) -> Unit,
     onClearVaultConfig: () -> Unit,
@@ -106,6 +119,8 @@ fun SettingsTabScreen(
     onSetReadReceipts: (Boolean) -> Unit,
     onSetOnlineStatus: (Boolean) -> Unit,
     onSetNotifications: (Boolean) -> Unit,
+    onSetGroupNotifications: (Boolean) -> Unit = {},
+    onSetCallNotifications: (Boolean) -> Unit = {},
     onSetVibration: (Boolean) -> Unit,
     onSyncSupabase: () -> Unit,
     onOpenChangeEmail: () -> Unit = {},
@@ -113,10 +128,27 @@ fun SettingsTabScreen(
     onSignOut: () -> Unit
 ) {
     var showEditProfileDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showBlockedContactsDialog by remember { mutableStateOf(false) }
+    var showTwoStepDialog by remember { mutableStateOf(false) }
+    var showActiveSessionsDialog by remember { mutableStateOf(false) }
+    var showSoundVibrationDialog by remember { mutableStateOf(false) }
     var showStarredDialog by remember { mutableStateOf(false) }
     var showSqlSchemaDialog by remember { mutableStateOf(false) }
     var showHardwareVaultDialog by remember { mutableStateOf(false) }
     var showSignOutConfirmDialog by remember { mutableStateOf(false) }
+
+    val blockedContacts = remember(allContacts) { allContacts.filter { it.isBlocked } }
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val navyText = if (isDark) MaterialTheme.colorScheme.onBackground else VibeNavy
+    val subText = if (isDark) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF5D7699)
+    val cardBg = if (isDark) MaterialTheme.colorScheme.surface else Color.White
+    val cardBorder = if (isDark) {
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+    } else {
+        BorderStroke(1.dp, Color(0xFFE6EFFC))
+    }
+    val dividerColor = if (isDark) MaterialTheme.colorScheme.outline.copy(alpha = 0.28f) else Color(0xFFEDF3FC)
 
     val profilePhotoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -133,555 +165,876 @@ fun SettingsTabScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        item {
-            Text(
-                text = "Settings",
-                style = MaterialTheme.typography.headlineLarge,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "Personalize your VibeChat profile, appearance & hardware-encrypted cloud vault",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+    Box(modifier = Modifier.fillMaxSize()) {
+        VibeMainScreenBackdrop(isDark = isDark)
 
-        // Profile Card
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_profile_card"),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-                )
-            ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Header
+            item {
                 Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = null,
+                        tint = navyText,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Text(
+                        text = "Settings",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = navyText
+                    )
+                }
+            }
+
+            // Profile Card with Avatar + Edit Profile pill
+            item {
+                Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .testTag("settings_profile_card"),
+                    shape = RoundedCornerShape(22.dp),
+                    border = cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 2.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
                 ) {
-                    Box(
+                    Column(
                         modifier = Modifier
-                            .clickable {
-                                profilePhotoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            },
-                        contentAlignment = Alignment.BottomEnd
+                            .fillMaxWidth()
+                            .padding(16.dp)
                     ) {
-                        VibeAvatar(
-                            name = session.displayName.ifBlank { "Vibe User" },
-                            avatarColorHex = session.avatarColor,
-                            avatarUri = session.avatarUri,
-                            size = 64.dp,
-                            isOnline = session.onlineStatusVisible,
-                            showOnlineIndicator = true
-                        )
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(22.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
-                                .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { showEditProfileDialog = true }
+                                .padding(bottom = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .clickable {
+                                        profilePhotoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                contentAlignment = Alignment.BottomEnd
+                            ) {
+                                VibeAvatar(
+                                    name = session.displayName.ifBlank { "Vibe User" },
+                                    avatarColorHex = session.avatarColor,
+                                    avatarUri = session.avatarUri,
+                                    size = 58.dp,
+                                    isOnline = session.onlineStatusVisible,
+                                    showOnlineIndicator = false
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(VibeBlue)
+                                        .border(1.5.dp, Color.White, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CameraAlt,
+                                        contentDescription = "Change profile picture",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = session.displayName.ifBlank { "Vibe User" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = navyText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "@${session.username.ifBlank { "user" }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = subText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Icon(
-                                imageVector = Icons.Default.CameraAlt,
-                                contentDescription = "Change profile picture",
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(12.dp)
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = "View profile",
+                                tint = navyText.copy(alpha = 0.6f)
                             )
                         }
-                    }
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = session.displayName.ifBlank { "Vibe User" },
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "@${session.username.ifBlank { "user" }} • ${session.statusText}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = session.bio,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(
-                        onClick = { showEditProfileDialog = true },
-                        modifier = Modifier.testTag("edit_profile_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = "Edit Profile",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-        }
 
-        // Account & Security Card (Change Email Address & Change Password)
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(vertical = 8.dp)) {
-                    Text(
-                        text = "Account & Security",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenChangeEmail() }
-                            .testTag("settings_change_email_row")
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MailOutline,
-                            contentDescription = "Change Email Address",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Change Email Address",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = session.email.ifBlank { "Update your linked email" },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 18.dp),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenChangePassword() }
-                            .testTag("settings_change_password_row")
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = "Change Password",
-                            tint = MaterialTheme.colorScheme.secondary
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Change Password",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Keep your account secure",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-
-        // Hardware Keystore Vault & Proxy Card (Zero APK Keys)
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Security,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Edge Function Access-Point",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Main Root: Secure Cloud Gateway (Active)\nZero API keys stored in app • Connected securely via cloud backend",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { showHardwareVaultDialog = true },
-                            shape = RoundedCornerShape(14.dp),
+                        Surface(
+                            onClick = { showEditProfileDialog = true },
+                            shape = RoundedCornerShape(50),
+                            color = if (isDark) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else Color(0xFFEAF3FF),
+                            border = if (isDark) null else BorderStroke(1.dp, Color(0xFFD5E6FC)),
                             modifier = Modifier
-                                .weight(1f)
-                                .testTag("configure_vault_button")
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("edit_profile_button")
                         ) {
-                            Text("Configure Root")
-                        }
-
-                        OutlinedButton(
-                            onClick = onSyncSupabase,
-                            enabled = !isSyncingCloud,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            if (isSyncingCloud) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "Edit Profile",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDark) MaterialTheme.colorScheme.onPrimaryContainer else VibeNavy
                                 )
-                            } else {
-                                Text("Sync Cloud")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Account & Privacy Section
+            item {
+                Text(
+                    text = "Account & Privacy",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = navyText,
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    border = cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
+                ) {
+                    Column {
+                        SettingsActionRow(
+                            icon = Icons.Default.Lock,
+                            title = "Privacy Settings",
+                            subtitle = null,
+                            navyText = navyText,
+                            subText = subText,
+                            onClick = { showPrivacyDialog = true }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsActionRow(
+                            icon = Icons.Default.Block,
+                            title = "Blocked Contacts",
+                            subtitle = if (blockedContacts.isNotEmpty()) "${blockedContacts.size} blocked" else null,
+                            navyText = navyText,
+                            subText = subText,
+                            onClick = { showBlockedContactsDialog = true }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsActionRow(
+                            icon = Icons.Default.VerifiedUser,
+                            title = "Two-Step Verification",
+                            subtitle = null,
+                            navyText = navyText,
+                            subText = subText,
+                            onClick = { showTwoStepDialog = true }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsActionRow(
+                            icon = Icons.Default.Devices,
+                            title = "Active Sessions",
+                            subtitle = null,
+                            navyText = navyText,
+                            subText = subText,
+                            onClick = { showActiveSessionsDialog = true }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsActionRow(
+                            icon = Icons.Default.MailOutline,
+                            title = "Change Email Address",
+                            subtitle = session.email.ifBlank { "Update your linked email" },
+                            navyText = navyText,
+                            subText = subText,
+                            modifier = Modifier.testTag("settings_change_email_row"),
+                            onClick = onOpenChangeEmail
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsActionRow(
+                            icon = Icons.Default.Security,
+                            title = "Change Password",
+                            subtitle = "Keep your account secure",
+                            navyText = navyText,
+                            subText = subText,
+                            modifier = Modifier.testTag("settings_change_password_row"),
+                            onClick = onOpenChangePassword
+                        )
+                    }
+                }
+            }
+
+            // Notifications Section
+            item {
+                Text(
+                    text = "Notifications",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = navyText,
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    border = cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
+                ) {
+                    Column {
+                        SettingsSwitchRow(
+                            icon = Icons.Default.Notifications,
+                            title = "Message Notifications",
+                            checked = session.notificationsEnabled,
+                            navyText = navyText,
+                            onCheckedChange = onSetNotifications
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsSwitchRow(
+                            icon = Icons.Default.Group,
+                            title = "Group Notifications",
+                            checked = session.groupNotificationsEnabled,
+                            navyText = navyText,
+                            onCheckedChange = onSetGroupNotifications
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsSwitchRow(
+                            icon = Icons.Default.Call,
+                            title = "Call Notifications",
+                            checked = session.callNotificationsEnabled,
+                            navyText = navyText,
+                            onCheckedChange = onSetCallNotifications
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsActionRow(
+                            icon = Icons.AutoMirrored.Filled.VolumeUp,
+                            title = "Sound & Vibration",
+                            subtitle = null,
+                            navyText = navyText,
+                            subText = subText,
+                            onClick = { showSoundVibrationDialog = true }
+                        )
+                    }
+                }
+            }
+
+            // Appearance Section
+            item {
+                Text(
+                    text = "Appearance",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = navyText,
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    border = cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        val modeLabel = when (session.darkMode) {
+                            "DARK" -> "Dark"
+                            "SYSTEM" -> "Auto"
+                            else -> "Light"
+                        }
+                        val modeIcon = when (session.darkMode) {
+                            "DARK" -> Icons.Default.DarkMode
+                            "SYSTEM" -> Icons.Default.BrightnessAuto
+                            else -> Icons.Default.LightMode
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Palette,
+                                    contentDescription = null,
+                                    tint = VibeBlue,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = "Theme Mode",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = navyText
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = modeIcon,
+                                    contentDescription = null,
+                                    tint = VibeBlue,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = modeLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = subText
+                                )
                             }
                         }
 
-                        IconButton(onClick = { showSqlSchemaDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Default.Code,
-                                contentDescription = "View SQL Schema",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
-            }
-        }
+                        Spacer(modifier = Modifier.height(12.dp))
 
-        // Appearance & Chat Accent Theme
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Palette,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(
-                            text = "Appearance & Vibe Accent",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(
-                            Triple("LIGHT", "Light", Icons.Default.LightMode),
-                            Triple("DARK", "Dark", Icons.Default.DarkMode),
-                            Triple("SYSTEM", "Auto", Icons.Default.BrightnessAuto)
-                        ).forEach { (mode, label, icon) ->
-                            FilterChip(
-                                selected = session.darkMode == mode,
-                                onClick = { onSetDarkMode(mode) },
-                                label = { Text(label) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Text(
-                        text = "Chat Bubble & Accent Palette",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        ChatAccentTheme.entries.forEach { theme ->
-                            val isSelected = session.accentThemeId == theme.id
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { onSetAccentTheme(theme.id) }
-                                    .padding(6.dp)
-                            ) {
-                                Box(
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                Triple("LIGHT", "Light", Icons.Default.LightMode),
+                                Triple("DARK", "Dark", Icons.Default.DarkMode),
+                                Triple("SYSTEM", "Auto", Icons.Default.BrightnessAuto)
+                            ).forEach { (mode, label, icon) ->
+                                val selected = session.darkMode == mode
+                                Surface(
+                                    onClick = { onSetDarkMode(mode) },
+                                    shape = RoundedCornerShape(50),
+                                    color = when {
+                                        selected -> VibeBlue
+                                        isDark -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                        else -> Color(0xFFEFF5FF)
+                                    },
                                     modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(CircleShape)
-                                        .background(theme.primary)
-                                        .border(
-                                            width = if (isSelected) 3.dp else 0.dp,
-                                            color = if (isSelected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                                            shape = CircleShape
-                                        ),
-                                    contentAlignment = Alignment.Center
+                                        .weight(1f)
+                                        .height(40.dp)
                                 ) {
-                                    if (isSelected) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = "Selected theme",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp)
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (selected) Color.White else VibeBlue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (selected) Color.White else navyText
                                         )
                                     }
                                 }
-                                Spacer(modifier = Modifier.height(4.dp))
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Text(
+                            text = "Accent Palette",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = subText
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            ChatAccentTheme.entries.forEach { theme ->
+                                val isSelected = session.accentThemeId == theme.id
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { onSetAccentTheme(theme.id) }
+                                        .padding(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(theme.primary)
+                                            .border(
+                                                width = if (isSelected) 3.dp else 0.dp,
+                                                color = if (isSelected) navyText else Color.Transparent,
+                                                shape = CircleShape
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = "Selected theme",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = theme.label.substringBefore(" "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = subText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Starred Messages
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable { showStarredDialog = true },
+                    shape = RoundedCornerShape(20.dp),
+                    border = cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = Color(0xFFF59E0B)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
                                 Text(
-                                    text = theme.label.substringBefore(" "),
-                                    style = MaterialTheme.typography.labelSmall
+                                    text = "Starred Messages",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = navyText
+                                )
+                                Text(
+                                    text = "${starredMessages.size} bookmarked message(s)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = subText
+                                )
+                            }
+                        }
+                        Text(
+                            text = "View All",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VibeBlue
+                        )
+                    }
+                }
+            }
+
+            // Cloud Gateway / Edge Function Access-Point
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    border = cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                tint = VibeBlue
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Edge Function Access-Point",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = navyText
+                                )
+                                Text(
+                                    text = "Secure Cloud Gateway active • Zero API keys stored in app",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = subText
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { showHardwareVaultDialog = true },
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(containerColor = VibeBlue),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("configure_vault_button")
+                            ) {
+                                Text("Configure Root", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+
+                            OutlinedButton(
+                                onClick = onSyncSupabase,
+                                enabled = !isSyncingCloud,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, VibeBlue.copy(alpha = 0.5f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (isSyncingCloud) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = VibeBlue
+                                    )
+                                } else {
+                                    Text("Sync Cloud", color = VibeBlue, maxLines = 1)
+                                }
+                            }
+
+                            IconButton(onClick = { showSqlSchemaDialog = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Code,
+                                    contentDescription = "View SQL Schema",
+                                    tint = VibeBlue
                                 )
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Starred Messages Card
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .clickable { showStarredDialog = true },
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Row(
+            // Sign Out Button
+            item {
+                OutlinedButton(
+                    onClick = { showSignOutConfirmDialog = true },
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(18.dp),
+                        .height(50.dp)
+                        .testTag("sign_out_button"),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Sign Out",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // About VibeChat Branding Card
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_about_app_card"),
+                    shape = RoundedCornerShape(20.dp),
+                    border = cardBorder,
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isDark) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f) else Color(0xFFF0F6FF)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VibeChatAppIconImage(size = 56.dp)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column {
+                            Text(
+                                text = "VibeChat",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = navyText
+                            )
+                            Text(
+                                text = "Connect • Chat • Be You",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VibeBlue,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Version ${BuildConfig.VERSION_NAME} • Secure Cloud Sync",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = subText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Privacy Settings Dialog
+    if (showPrivacyDialog) {
+        AlertDialog(
+            onDismissRequest = { showPrivacyDialog = false },
+            title = { Text("Privacy Settings") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.DoneAll, contentDescription = null, tint = VibeBlue)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Read Receipts")
+                        }
+                        Switch(
+                            checked = session.readReceiptsEnabled,
+                            onCheckedChange = onSetReadReceipts,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VibeBlue,
+                                checkedBorderColor = Color.Transparent,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = if (isDark) Color(0xFF2B4568) else Color(0xFFD5E0F0),
+                                uncheckedBorderColor = Color.Transparent
+                            )
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Visibility, contentDescription = null, tint = VibeBlue)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Show Online Status")
+                        }
+                        Switch(
+                            checked = session.onlineStatusVisible,
+                            onCheckedChange = onSetOnlineStatus,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VibeBlue,
+                                checkedBorderColor = Color.Transparent,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = if (isDark) Color(0xFF2B4568) else Color(0xFFD5E0F0),
+                                uncheckedBorderColor = Color.Transparent
+                            )
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPrivacyDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    // Blocked Contacts Dialog
+    if (showBlockedContactsDialog) {
+        AlertDialog(
+            onDismissRequest = { showBlockedContactsDialog = false },
+            title = { Text("Blocked Contacts (${blockedContacts.size})") },
+            text = {
+                if (blockedContacts.isEmpty()) {
+                    Text(
+                        text = "You haven't blocked anyone yet. You can block a contact from inside their chat menu.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.height(220.dp)
+                    ) {
+                        items(blockedContacts, key = { it.id }) { contact ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                VibeAvatar(
+                                    name = contact.displayName,
+                                    avatarColorHex = contact.avatarColor,
+                                    avatarUri = contact.avatarUri,
+                                    size = 40.dp
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(contact.displayName, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "@${contact.username}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(onClick = { onToggleBlockContact(contact.id) }) {
+                                    Text("Unblock", color = VibeBlue)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBlockedContactsDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    // Two-Step Verification Dialog
+    if (showTwoStepDialog) {
+        AlertDialog(
+            onDismissRequest = { showTwoStepDialog = false },
+            title = { Text("Two-Step Verification") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Email verification codes protect your VibeChat sign-ins and email changes.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Linked email: ${session.email.ifBlank { "Not set" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VibeBlue,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showTwoStepDialog = false
+                        onOpenChangeEmail()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VibeBlue)
+                ) {
+                    Text("Change Email")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTwoStepDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    // Active Sessions Dialog
+    if (showActiveSessionsDialog) {
+        AlertDialog(
+            onDismissRequest = { showActiveSessionsDialog = false },
+            title = { Text("Active Sessions") },
+            text = {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "This Android Device (Active)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = session.email.ifBlank { session.username.ifBlank { "Signed-in account" } },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "Session ID: ${session.userId.take(12)}…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Cloud Service Connected",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF16A34A),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showActiveSessionsDialog = false
+                        showSignOutConfirmDialog = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Sign Out")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showActiveSessionsDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    // Sound & Vibration Dialog
+    if (showSoundVibrationDialog) {
+        AlertDialog(
+            onDismissRequest = { showSoundVibrationDialog = false },
+            title = { Text("Sound & Vibration") },
+            text = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Star,
-                            contentDescription = null,
-                            tint = Color(0xFFF59E0B)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = "Starred Messages",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "${starredMessages.size} bookmarked message(s)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Icon(Icons.Default.Vibration, contentDescription = null, tint = VibeBlue)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Haptic Vibration")
                     }
-                    Text(
-                        text = "View All",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
+                    Switch(
+                        checked = session.vibrationEnabled,
+                        onCheckedChange = onSetVibration,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = VibeBlue,
+                            checkedBorderColor = Color.Transparent,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = if (isDark) Color(0xFF2B4568) else Color(0xFFD5E0F0),
+                            uncheckedBorderColor = Color.Transparent
+                        )
                     )
                 }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSoundVibrationDialog = false }) { Text("Done") }
             }
-        }
-
-        // Privacy & Notifications
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "Privacy & Notifications",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.DoneAll, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Read Receipts")
-                        }
-                        Switch(checked = session.readReceiptsEnabled, onCheckedChange = onSetReadReceipts)
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Visibility, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Show Online Status")
-                        }
-                        Switch(checked = session.onlineStatusVisible, onCheckedChange = onSetOnlineStatus)
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Notifications, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Push Notifications")
-                        }
-                        Switch(checked = session.notificationsEnabled, onCheckedChange = onSetNotifications)
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Vibration, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Haptic Vibration")
-                        }
-                        Switch(checked = session.vibrationEnabled, onCheckedChange = onSetVibration)
-                    }
-                }
-            }
-        }
-
-        // Sign Out Button
-        item {
-            OutlinedButton(
-                onClick = { showSignOutConfirmDialog = true },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("sign_out_button"),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Logout,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Sign Out",
-                    color = MaterialTheme.colorScheme.error,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-
-        // About VibeChat App Branding Card
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_about_app_card"),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                )
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    VibeChatAppIconImage(size = 58.dp)
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column {
-                        Text(
-                            text = "VibeChat",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Connect • Chat • Be You",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Version ${BuildConfig.VERSION_NAME} • Secure Cloud Sync",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
+        )
     }
 
     if (showSignOutConfirmDialog) {
@@ -720,12 +1073,12 @@ fun SettingsTabScreen(
                                 modifier = Modifier
                                     .size(36.dp)
                                     .clip(CircleShape)
-                                    .background(androidx.compose.ui.graphics.Color(0xFF4285F4)),
+                                    .background(Color(0xFF4285F4)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = session.displayName.firstOrNull()?.uppercase() ?: "G",
-                                    color = androidx.compose.ui.graphics.Color.White,
+                                    color = Color.White,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -797,7 +1150,8 @@ fun SettingsTabScreen(
                     onClick = {
                         onSaveVaultConfig(accessPointUrl, "", "")
                         showHardwareVaultDialog = false
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VibeBlue)
                 ) {
                     Text("Save Root")
                 }
@@ -866,14 +1220,14 @@ fun SettingsTabScreen(
                             modifier = Modifier
                                 .size(24.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
+                                .background(VibeBlue)
                                 .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.CameraAlt,
                                 contentDescription = "Pick photo",
-                                tint = MaterialTheme.colorScheme.onPrimary,
+                                tint = Color.White,
                                 modifier = Modifier.size(14.dp)
                             )
                         }
@@ -970,7 +1324,8 @@ fun SettingsTabScreen(
                     onClick = {
                         onUpdateProfile(name, username, bio, statusText, colorHex, currentAvatarUri)
                         showEditProfileDialog = false
-                    }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VibeBlue)
                 ) {
                     Text("Save")
                 }
@@ -1010,7 +1365,7 @@ fun SettingsTabScreen(
                                         Text(
                                             text = msg.senderName,
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
+                                            color = VibeBlue,
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
@@ -1046,7 +1401,7 @@ fun SettingsTabScreen(
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(
-                        text = "Run this script in your Supabase SQL Editor. It automatically syncs all Supabase Authentication users (including miebaka / danikalthom@gmail.com) into public profiles and enables username search:",
+                        text = "Run this script in your Supabase SQL Editor. It automatically syncs all Supabase Authentication users into public profiles and enables username search:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1069,13 +1424,115 @@ fun SettingsTabScreen(
                         onClick = {
                             clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(SupabaseClientManager.SUPABASE_SQL_SCHEMA.trim()))
                             copiedToClipboard = true
-                        }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = VibeBlue)
                     ) {
                         Text(if (copiedToClipboard) "Copied!" else "Copy SQL")
                     }
                     TextButton(onClick = { showSqlSchemaDialog = false }) { Text("Done") }
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun SettingsActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String?,
+    navyText: Color,
+    subText: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = VibeBlue,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = navyText
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = subText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = navyText.copy(alpha = 0.6f)
+        )
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    icon: ImageVector,
+    title: String,
+    checked: Boolean,
+    navyText: Color,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val isDarkSwitch = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = VibeBlue,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = navyText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = VibeBlue,
+                checkedBorderColor = Color.Transparent,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = if (isDarkSwitch) Color(0xFF2B4568) else Color(0xFFD5E0F0),
+                uncheckedBorderColor = Color.Transparent
+            )
         )
     }
 }

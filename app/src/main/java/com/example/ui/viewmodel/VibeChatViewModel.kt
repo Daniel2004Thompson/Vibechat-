@@ -17,8 +17,14 @@ import com.example.data.repository.ChatAssistResult
 import com.example.data.repository.UserPreferencesRepository
 import com.example.data.repository.UserSessionPrefs
 import com.example.data.repository.VibeChatRepository
+import com.example.data.remote.CallSignal
+import com.example.data.remote.CallSignalType
+import com.example.data.remote.RealtimeConnectionState
+import com.example.ui.screens.ActiveCallUiState
+import com.example.ui.screens.CallPhase
 import com.example.util.HardwareVaultManager
 import com.example.util.ProfilePictureManager
+import com.example.util.WebRtcCallManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,7 +34,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 enum class ChatFilterType(val label: String) {
     ALL("All"),
@@ -38,9 +46,9 @@ enum class ChatFilterType(val label: String) {
 }
 
 enum class ContactFilterType(val label: String) {
-    ALL("All Contacts"),
-    ONLINE("Online Now"),
-    FAVORITES("Favorites")
+    ALL("All"),
+    ONLINE("Online"),
+    RECENT("Recent")
 }
 
 data class GroupedStatusUser(
@@ -160,6 +168,15 @@ class VibeChatViewModel(
     private val hiddenMessageIds = mutableSetOf<String>()
     private var typingIdleJob: Job? = null
     private var realtimeEventsJob: Job? = null
+    private var callSignalsJob: Job? = null
+    private var callTimerJob: Job? = null
+    private var callTimeoutJob: Job? = null
+    private var callAutoDismissJob: Job? = null
+    private var pendingOfferSdp: String? = null
+
+    val webRtcCallManager = WebRtcCallManager(appContext)
+    private val _callState = MutableStateFlow(ActiveCallUiState())
+    val callState: StateFlow<ActiveCallUiState> = _callState.asStateFlow()
 
     private var messagesJob: Job? = null
     private var conversationJob: Job? = null
@@ -249,9 +266,13 @@ class VibeChatViewModel(
                 val matchesFilter = when (filter) {
                     ContactFilterType.ALL -> true
                     ContactFilterType.ONLINE -> contact.isOnline
-                    ContactFilterType.FAVORITES -> contact.isFavorite
+                    ContactFilterType.RECENT -> true
                 }
                 matchesQuery && matchesFilter
+            }
+            .let { list ->
+                if (filter == ContactFilterType.RECENT) list.sortedByDescending { it.lastSeenMillis }
+                else list
             }
     }.stateIn(
         scope = viewModelScope,
@@ -364,9 +385,16 @@ class VibeChatViewModel(
                             currentUserName = session.displayName.ifBlank { "You" },
                             currentUserColor = session.avatarColor
                         )
-                        if (dto.senderId != session.userId && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                        if (!dto.senderId.equals(session.userId, ignoreCase = true) && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
                             val isViewingRoom = _activeConversationId.value == dto.roomId
                             com.example.data.remote.SupabaseChatService.markChat(dto.roomId, read = isViewingRoom)
+                        }
+                        if (!SupabaseClientManager.currentAccessToken.isNullOrBlank() &&
+                            (_activeConversation.value == null || _activeConversation.value?.name.equals("Chat", ignoreCase = true) ||
+                                _activeConversation.value?.name.equals(session.username, ignoreCase = true) ||
+                                _activeConversation.value?.name.equals(session.displayName, ignoreCase = true))
+                        ) {
+                            repository.syncChatRoomsFromSupabase(session.userId, session.displayName, session.username)
                         }
                     }
                     is com.example.data.remote.RealtimeMessageEvent.Update -> {
@@ -386,6 +414,12 @@ class VibeChatViewModel(
                         repository.removeHiddenMessageLocally(event.messageId)
                     }
                 }
+            }
+        }
+        callSignalsJob?.cancel()
+        callSignalsJob = viewModelScope.launch {
+            realtimeClient.incomingCallSignals.collect { signal ->
+                handleIncomingCallSignal(signal)
             }
         }
     }
@@ -427,7 +461,11 @@ class VibeChatViewModel(
             }
 
             // Sync only visible rooms (rooms with >= 1 visible message)
-            repository.syncChatRoomsFromSupabase(userId)
+            repository.syncChatRoomsFromSupabase(
+                userId,
+                sessionState.value.displayName,
+                remoteUsername.ifBlank { localUsername }
+            )
 
             // Connect Supabase Realtime + Presence
             realtimeClient.connect(userId, remoteUsername.ifBlank { localUsername })
@@ -468,7 +506,436 @@ class VibeChatViewModel(
         super.onCleared()
         typingIdleJob?.cancel()
         realtimeEventsJob?.cancel()
+        callSignalsJob?.cancel()
+        callTimerJob?.cancel()
+        callTimeoutJob?.cancel()
+        callAutoDismissJob?.cancel()
+        webRtcCallManager.releaseAll()
         realtimeClient.disconnect()
+    }
+
+    // --- Peer-to-Peer WebRTC Voice & Video Calling (Supabase Realtime Broadcast Signaling) ---
+
+    private fun isSignalForMe(targetUserId: String, session: UserSessionPrefs): Boolean {
+        if (targetUserId.isBlank()) return false
+        val myCanonical = SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email)
+        val cleanHandle = session.username.removePrefix("@")
+        return targetUserId.equals(session.userId, ignoreCase = true) ||
+            targetUserId.equals(myCanonical, ignoreCase = true) ||
+            (session.email.isNotBlank() && targetUserId.equals(session.email, ignoreCase = true)) ||
+            (cleanHandle.isNotBlank() && targetUserId.equals(cleanHandle, ignoreCase = true))
+    }
+
+    private fun isSignalFromMe(fromUserId: String, session: UserSessionPrefs): Boolean {
+        if (fromUserId.isBlank()) return false
+        val myCanonical = SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email)
+        return fromUserId.equals(session.userId, ignoreCase = true) ||
+            fromUserId.equals(myCanonical, ignoreCase = true) ||
+            (session.email.isNotBlank() && fromUserId.equals(session.email, ignoreCase = true))
+    }
+
+    private fun wireWebRtcCallbacks(callId: String, roomId: String, peerUserId: String, isVideo: Boolean) {
+        val session = sessionState.value
+        val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+        val myName = session.displayName.ifBlank { session.username.ifBlank { "VibeChat User" } }
+        webRtcCallManager.onIceCandidateReady = { candidate ->
+            realtimeClient.sendCallSignal(
+                CallSignal(
+                    type = CallSignalType.ICE,
+                    callId = callId,
+                    roomId = roomId,
+                    fromUserId = myId,
+                    fromName = myName,
+                    fromAvatarColor = session.avatarColor,
+                    fromAvatarUri = session.avatarUri,
+                    targetUserId = peerUserId,
+                    isVideo = isVideo,
+                    iceCandidate = candidate.sdp,
+                    sdpMid = candidate.sdpMid,
+                    sdpMLineIndex = candidate.sdpMLineIndex
+                )
+            )
+        }
+        webRtcCallManager.onPeerConnected = {
+            callTimeoutJob?.cancel()
+            _callState.update { current ->
+                if (current.callId == callId && current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) {
+                    current.copy(phase = CallPhase.CONNECTED, statusNote = null)
+                } else current
+            }
+            startCallTimer(callId)
+        }
+        webRtcCallManager.onPeerDisconnected = {
+            viewModelScope.launch {
+                if (_callState.value.callId == callId && _callState.value.phase != CallPhase.ENDED && _callState.value.phase != CallPhase.IDLE) {
+                    finishCallUi("Connection lost")
+                }
+            }
+        }
+    }
+
+    private fun startCallTimer(callId: String) {
+        callTimerJob?.cancel()
+        callTimerJob = viewModelScope.launch {
+            while (_callState.value.callId == callId && _callState.value.phase == CallPhase.CONNECTED) {
+                delay(1000L)
+                _callState.update { current ->
+                    if (current.callId == callId && current.phase == CallPhase.CONNECTED) {
+                        current.copy(durationSec = current.durationSec + 1)
+                    } else current
+                }
+            }
+        }
+    }
+
+    private fun startRingingTimeout(callId: String) {
+        callTimeoutJob?.cancel()
+        callTimeoutJob = viewModelScope.launch {
+            delay(45_000L)
+            val current = _callState.value
+            if (current.callId == callId &&
+                (current.phase == CallPhase.OUTGOING_RINGING || current.phase == CallPhase.INCOMING_RINGING)
+            ) {
+                val session = sessionState.value
+                val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+                if (current.peerUserId.isNotBlank()) {
+                    realtimeClient.sendCallSignal(
+                        CallSignal(
+                            type = CallSignalType.END,
+                            callId = callId,
+                            roomId = current.roomId,
+                            fromUserId = myId,
+                            fromName = session.displayName.ifBlank { "VibeChat User" },
+                            targetUserId = current.peerUserId,
+                            isVideo = current.isVideo
+                        )
+                    )
+                }
+                finishCallUi(if (current.phase == CallPhase.OUTGOING_RINGING) "No answer" else "Missed call")
+            }
+        }
+    }
+
+    private fun finishCallUi(note: String) {
+        callTimerJob?.cancel()
+        callTimeoutJob?.cancel()
+        callAutoDismissJob?.cancel()
+        pendingOfferSdp = null
+        webRtcCallManager.disposeCall()
+        _callState.update { it.copy(phase = CallPhase.ENDED, statusNote = note) }
+        callAutoDismissJob = viewModelScope.launch {
+            delay(1500L)
+            _callState.value = ActiveCallUiState()
+        }
+    }
+
+    fun startOutgoingCall(
+        roomId: String,
+        peerUserId: String,
+        peerName: String,
+        peerAvatarColor: String,
+        peerAvatarUri: String?,
+        isVideo: Boolean
+    ) {
+        val session = sessionState.value
+        if (peerUserId.isBlank()) {
+            showBanner("Cannot place call: participant ID unavailable")
+            return
+        }
+        if (isSignalFromMe(peerUserId, session)) {
+            showBanner("You cannot call yourself")
+            return
+        }
+        if (_blockedUserIds.value.contains(peerUserId)) {
+            showBanner("Unblock this contact to place a call")
+            return
+        }
+        if (_callState.value.phase != CallPhase.IDLE) {
+            showBanner("A call is already in progress")
+            return
+        }
+        if (realtimeClient.connectionState.value != RealtimeConnectionState.CONNECTED) {
+            realtimeClient.connect(session.userId, session.username)
+            showBanner("Cloud realtime is disconnected — please try again in a moment")
+            return
+        }
+
+        val callId = "call_${UUID.randomUUID().toString().take(12)}"
+        val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+        val myName = session.displayName.ifBlank { session.username.ifBlank { "VibeChat User" } }
+
+        callAutoDismissJob?.cancel()
+        _callState.value = ActiveCallUiState(
+            phase = CallPhase.OUTGOING_RINGING,
+            callId = callId,
+            roomId = roomId,
+            peerUserId = peerUserId,
+            peerName = peerName.ifBlank { "VibeChat User" },
+            peerAvatarColor = peerAvatarColor.ifBlank { "#0066E6" },
+            peerAvatarUri = peerAvatarUri,
+            isVideo = isVideo,
+            isSpeakerOn = isVideo,
+            statusNote = null
+        )
+
+        val initialized = webRtcCallManager.startSession(isVideo)
+        if (!initialized) {
+            finishCallUi("Audio/video engine unavailable")
+            return
+        }
+        wireWebRtcCallbacks(callId, roomId, peerUserId, isVideo)
+
+        webRtcCallManager.createOffer(
+            isVideo = isVideo,
+            onSdpCreated = { offer ->
+                val sent = realtimeClient.sendCallSignal(
+                    CallSignal(
+                        type = CallSignalType.OFFER,
+                        callId = callId,
+                        roomId = roomId,
+                        fromUserId = myId,
+                        fromName = myName,
+                        fromAvatarColor = session.avatarColor,
+                        fromAvatarUri = session.avatarUri,
+                        targetUserId = peerUserId,
+                        isVideo = isVideo,
+                        sdp = offer.description
+                    )
+                )
+                if (!sent) {
+                    viewModelScope.launch { finishCallUi("Realtime connection lost") }
+                } else {
+                    startRingingTimeout(callId)
+                }
+            },
+            onError = { err ->
+                viewModelScope.launch { finishCallUi(err) }
+            }
+        )
+    }
+
+    private fun handleIncomingCallSignal(signal: CallSignal) {
+        val session = sessionState.value
+        if (!session.isLoggedIn) return
+        if (isSignalFromMe(signal.fromUserId, session)) return
+        if (!isSignalForMe(signal.targetUserId, session)) return
+
+        val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+        val myName = session.displayName.ifBlank { session.username.ifBlank { "VibeChat User" } }
+        val current = _callState.value
+
+        when (signal.type) {
+            CallSignalType.OFFER -> {
+                if (_blockedUserIds.value.contains(signal.fromUserId)) return
+                if (current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) {
+                    realtimeClient.sendCallSignal(
+                        CallSignal(
+                            type = CallSignalType.BUSY,
+                            callId = signal.callId,
+                            roomId = signal.roomId,
+                            fromUserId = myId,
+                            fromName = myName,
+                            targetUserId = signal.fromUserId,
+                            isVideo = signal.isVideo
+                        )
+                    )
+                    return
+                }
+                callAutoDismissJob?.cancel()
+                pendingOfferSdp = signal.sdp
+                _callState.value = ActiveCallUiState(
+                    phase = CallPhase.INCOMING_RINGING,
+                    callId = signal.callId,
+                    roomId = signal.roomId,
+                    peerUserId = signal.fromUserId,
+                    peerName = signal.fromName,
+                    peerAvatarColor = signal.fromAvatarColor,
+                    peerAvatarUri = signal.fromAvatarUri,
+                    isVideo = signal.isVideo,
+                    isSpeakerOn = signal.isVideo
+                )
+                webRtcCallManager.startIncomingRingtone()
+                realtimeClient.sendCallSignal(
+                    CallSignal(
+                        type = CallSignalType.RINGING,
+                        callId = signal.callId,
+                        roomId = signal.roomId,
+                        fromUserId = myId,
+                        fromName = myName,
+                        targetUserId = signal.fromUserId,
+                        isVideo = signal.isVideo
+                    )
+                )
+                startRingingTimeout(signal.callId)
+            }
+            CallSignalType.RINGING -> {
+                if (current.callId == signal.callId && current.phase == CallPhase.OUTGOING_RINGING) {
+                    _callState.update { it.copy(statusNote = "Ringing…") }
+                }
+            }
+            CallSignalType.ACCEPT, CallSignalType.ANSWER -> {
+                if (current.callId != signal.callId) return
+                callTimeoutJob?.cancel()
+                _callState.update { it.copy(phase = CallPhase.CONNECTING, statusNote = null) }
+                signal.sdp?.let { answerSdp ->
+                    webRtcCallManager.setRemoteAnswer(answerSdp) { err ->
+                        viewModelScope.launch { finishCallUi(err) }
+                    }
+                }
+            }
+            CallSignalType.ICE -> {
+                if (current.callId != signal.callId) return
+                val cand = signal.iceCandidate ?: return
+                webRtcCallManager.addIceCandidate(signal.sdpMid, signal.sdpMLineIndex, cand)
+            }
+            CallSignalType.DECLINE -> {
+                if (current.callId == signal.callId) finishCallUi("Declined")
+            }
+            CallSignalType.BUSY -> {
+                if (current.callId == signal.callId) finishCallUi("User is busy")
+            }
+            CallSignalType.END -> {
+                if (current.callId == signal.callId) finishCallUi("Call ended")
+            }
+            CallSignalType.MEDIA_STATE -> {
+                if (current.callId == signal.callId) {
+                    _callState.update {
+                        it.copy(isPeerMuted = signal.micMuted, isPeerCameraOff = signal.cameraOff)
+                    }
+                }
+            }
+        }
+    }
+
+    fun acceptIncomingCall() {
+        val current = _callState.value
+        val offerSdp = pendingOfferSdp
+        if (current.phase != CallPhase.INCOMING_RINGING || offerSdp.isNullOrBlank()) {
+            finishCallUi("Call expired")
+            return
+        }
+        webRtcCallManager.stopRingtone()
+        callTimeoutJob?.cancel()
+        _callState.update { it.copy(phase = CallPhase.CONNECTING, statusNote = null) }
+
+        val initialized = webRtcCallManager.startSession(current.isVideo)
+        if (!initialized) {
+            declineIncomingCall()
+            return
+        }
+        wireWebRtcCallbacks(current.callId, current.roomId, current.peerUserId, current.isVideo)
+
+        val session = sessionState.value
+        val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+        val myName = session.displayName.ifBlank { session.username.ifBlank { "VibeChat User" } }
+
+        webRtcCallManager.setRemoteOfferAndCreateAnswer(
+            sdp = offerSdp,
+            isVideo = current.isVideo,
+            onAnswerCreated = { answer ->
+                realtimeClient.sendCallSignal(
+                    CallSignal(
+                        type = CallSignalType.ANSWER,
+                        callId = current.callId,
+                        roomId = current.roomId,
+                        fromUserId = myId,
+                        fromName = myName,
+                        fromAvatarColor = session.avatarColor,
+                        fromAvatarUri = session.avatarUri,
+                        targetUserId = current.peerUserId,
+                        isVideo = current.isVideo,
+                        sdp = answer.description
+                    )
+                )
+            },
+            onError = { err ->
+                viewModelScope.launch { finishCallUi(err) }
+            }
+        )
+    }
+
+    fun declineIncomingCall() {
+        val current = _callState.value
+        if (current.phase == CallPhase.IDLE) return
+        val session = sessionState.value
+        val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+        realtimeClient.sendCallSignal(
+            CallSignal(
+                type = CallSignalType.DECLINE,
+                callId = current.callId,
+                roomId = current.roomId,
+                fromUserId = myId,
+                fromName = session.displayName.ifBlank { "VibeChat User" },
+                targetUserId = current.peerUserId,
+                isVideo = current.isVideo
+            )
+        )
+        finishCallUi("Declined")
+    }
+
+    fun endActiveCall(statusNote: String = "Call ended") {
+        val current = _callState.value
+        if (current.phase == CallPhase.IDLE) return
+        if (current.peerUserId.isNotBlank()) {
+            val session = sessionState.value
+            val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+            realtimeClient.sendCallSignal(
+                CallSignal(
+                    type = CallSignalType.END,
+                    callId = current.callId,
+                    roomId = current.roomId,
+                    fromUserId = myId,
+                    fromName = session.displayName.ifBlank { "VibeChat User" },
+                    targetUserId = current.peerUserId,
+                    isVideo = current.isVideo
+                )
+            )
+        }
+        finishCallUi(statusNote)
+    }
+
+    private fun broadcastMediaState(muted: Boolean, cameraOff: Boolean) {
+        val current = _callState.value
+        if (current.phase != CallPhase.CONNECTED && current.phase != CallPhase.CONNECTING) return
+        val session = sessionState.value
+        val myId = session.userId.ifBlank { SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email) }
+        realtimeClient.sendCallSignal(
+            CallSignal(
+                type = CallSignalType.MEDIA_STATE,
+                callId = current.callId,
+                roomId = current.roomId,
+                fromUserId = myId,
+                fromName = session.displayName.ifBlank { "VibeChat User" },
+                targetUserId = current.peerUserId,
+                isVideo = current.isVideo,
+                micMuted = muted,
+                cameraOff = cameraOff
+            )
+        )
+    }
+
+    fun toggleCallMute() {
+        val next = !_callState.value.isMicMuted
+        webRtcCallManager.setMicMuted(next)
+        _callState.update { it.copy(isMicMuted = next) }
+        broadcastMediaState(muted = next, cameraOff = _callState.value.isCameraOff)
+    }
+
+    fun toggleCallSpeaker() {
+        val next = !_callState.value.isSpeakerOn
+        webRtcCallManager.setSpeakerphone(next)
+        _callState.update { it.copy(isSpeakerOn = next) }
+    }
+
+    fun toggleCallCamera() {
+        val next = !_callState.value.isCameraOff
+        webRtcCallManager.setCameraOff(next)
+        _callState.update { it.copy(isCameraOff = next) }
+        broadcastMediaState(muted = _callState.value.isMicMuted, cameraOff = next)
+    }
+
+    fun switchCallCamera() {
+        webRtcCallManager.switchCamera()
     }
 
     fun saveHardwareVaultConfig(
@@ -905,13 +1372,27 @@ class VibeChatViewModel(
 
     fun signOut(context: Context? = null) {
         viewModelScope.launch {
+            callTimerJob?.cancel()
+            callTimeoutJob?.cancel()
+            callAutoDismissJob?.cancel()
+            pendingOfferSdp = null
+            webRtcCallManager.disposeCall()
+            _callState.value = ActiveCallUiState()
             realtimeClient.disconnect()
             _needsUsernameSetup.value = false
             _usernameSetupError.value = null
             _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
+            _activeConversationId.value = null
+            _activeConversation.value = null
+            _activeConversationMessages.value = emptyList()
             _blockedUserIds.value = emptySet()
             hiddenMessageIds.clear()
+            val wasCloudSession = !sessionState.value.accessToken.isNullOrBlank() ||
+                !SupabaseClientManager.currentAccessToken.isNullOrBlank()
             SupabaseClientManager.currentAccessToken = null
+            if (wasCloudSession) {
+                repository.clearCachedChatsForSignOut()
+            }
             prefsRepository.clearSession()
             if (context != null) {
                 com.example.util.GoogleAuthManager.signOut(context, viewModelScope)
@@ -1001,7 +1482,9 @@ class VibeChatViewModel(
     ) {
         val clean = username.trim().removePrefix("@")
         if (clean.isBlank()) return
-        val foundUser = (_exactUserSearchState.value as? com.example.ui.components.ExactUserSearchState.Found)?.user
+        val foundUser = (_exactUserSearchState.value as? com.example.ui.components.ExactUserSearchState.Found)
+            ?.user
+            ?.takeIf { it.username.equals(clean, ignoreCase = true) }
         viewModelScope.launch {
             _isStartingExactChat.value = true
             val res = com.example.data.remote.SupabaseChatService.startChatByUsername(clean)
@@ -1013,7 +1496,7 @@ class VibeChatViewModel(
                     currentUserId = currentUid,
                     peerId = foundUser?.id.orEmpty(),
                     peerUsername = foundUser?.username ?: clean,
-                    peerDisplayName = foundUser?.displayName ?: "@$clean",
+                    peerDisplayName = foundUser?.displayName?.ifBlank { foundUser.username } ?: clean,
                     peerAvatarUrl = foundUser?.avatarUrl
                 )
                 openConversation(roomId)
@@ -1584,6 +2067,14 @@ class VibeChatViewModel(
 
     fun setNotificationsEnabled(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setNotificationsEnabled(enabled) }
+    }
+
+    fun setGroupNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setGroupNotificationsEnabled(enabled) }
+    }
+
+    fun setCallNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setCallNotificationsEnabled(enabled) }
     }
 
     fun setVibrationEnabled(enabled: Boolean) {
