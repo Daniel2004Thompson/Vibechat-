@@ -7,6 +7,14 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+data class LatestMessageStatus(
+    val conversationId: String,
+    val senderId: String,
+    val deliveryStatus: String,
+    val messageType: String,
+    val createdAtMillis: Long
+)
+
 @Dao
 interface VibeChatDao {
 
@@ -78,11 +86,14 @@ interface VibeChatDao {
     @Query("UPDATE conversations SET unreadCount = 0 WHERE id = :conversationId")
     suspend fun markConversationRead(conversationId: String)
 
-    @Query("UPDATE messages SET deliveryStatus = 'READ' WHERE conversationId = :conversationId AND senderId != :currentUserId AND deliveryStatus != 'READ'")
+    @Query("UPDATE messages SET deliveryStatus = 'READ' WHERE conversationId = :conversationId AND LOWER(senderId) != LOWER(:currentUserId) AND deliveryStatus != 'READ'")
     suspend fun markIncomingMessagesAsRead(conversationId: String, currentUserId: String)
 
-    @Query("UPDATE messages SET deliveryStatus = 'READ' WHERE conversationId = :conversationId AND senderId = :currentUserId AND deliveryStatus != 'READ'")
+    @Query("UPDATE messages SET deliveryStatus = 'READ' WHERE conversationId = :conversationId AND LOWER(senderId) = LOWER(:currentUserId) AND deliveryStatus != 'READ'")
     suspend fun markOutgoingMessagesAsRead(conversationId: String, currentUserId: String)
+
+    @Query("UPDATE messages SET deliveryStatus = 'READ' WHERE conversationId = :conversationId AND LOWER(senderId) = LOWER(:currentUserId) AND createdAtMillis <= :readUpToMillis AND deliveryStatus != 'READ'")
+    suspend fun markOutgoingMessagesAsReadUpTo(conversationId: String, currentUserId: String, readUpToMillis: Long)
 
     @Query("UPDATE messages SET deliveryStatus = :status WHERE id = :messageId")
     suspend fun updateMessageDeliveryStatus(messageId: String, status: String)
@@ -99,6 +110,17 @@ interface VibeChatDao {
 
     @Query("SELECT * FROM messages WHERE isStarred = 1 ORDER BY createdAtMillis DESC")
     fun observeStarredMessages(): Flow<List<MessageEntity>>
+
+    @Query("""
+        SELECT m.conversationId, m.senderId, m.deliveryStatus, m.messageType, m.createdAtMillis
+        FROM messages m
+        INNER JOIN (
+            SELECT conversationId, MAX(createdAtMillis) AS maxTs
+            FROM messages
+            GROUP BY conversationId
+        ) latest ON m.conversationId = latest.conversationId AND m.createdAtMillis = latest.maxTs
+    """)
+    fun observeLatestMessageStatuses(): Flow<List<LatestMessageStatus>>
 
     @Query("SELECT * FROM messages WHERE id = :messageId LIMIT 1")
     suspend fun getMessageById(messageId: String): MessageEntity?

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +43,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,12 +60,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.data.remote.SupabaseClientManager
+import com.example.data.remote.SupabaseVoiceNoteService
 import com.example.ui.theme.VibeBlue
 import com.example.ui.theme.VibeBlueLight
 import com.example.ui.theme.VibeCyan
 import com.example.util.DateUtils
 import com.example.util.VoiceRecorderHelper
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 fun parseHexColor(hex: String, fallback: Color = VibeBlue): Color {
     return try {
@@ -81,10 +86,9 @@ fun parseHexColor(hex: String, fallback: Color = VibeBlue): Color {
 }
 
 fun extractInitials(name: String): String {
-    val parts = name.trim().split("\\s+".toRegex()).filter { it.isNotEmpty() }
-    if (parts.isEmpty()) return "VC"
-    if (parts.size == 1) return parts[0].take(2).uppercase()
-    return "${parts[0].first().uppercaseChar()}${parts[1].first().uppercaseChar()}"
+    val cleaned = name.trim().removePrefix("@").trim()
+    val firstChar = cleaned.firstOrNull { it.isLetterOrDigit() }
+    return firstChar?.uppercaseChar()?.toString() ?: "V"
 }
 
 @Composable
@@ -126,7 +130,7 @@ fun VibeAvatar(
                     text = extractInitials(name),
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = (size.value * 0.36f).sp
+                    fontSize = (size.value * 0.44f).sp
                 )
             }
 
@@ -236,15 +240,25 @@ fun VoiceWaveformPlayer(
     val playbackSpeed by voiceRecorderHelper.playbackSpeed.collectAsState()
 
     var localError by remember(mediaUri) { mutableStateOf<String?>(null) }
+    var resolvedUrl by remember(mediaUri) { mutableStateOf<String?>(null) }
+    var isLoadingAudio by remember(mediaUri) { mutableStateOf(false) }
+    val currentResolvedUrl by rememberUpdatedState(resolvedUrl)
+    val scope = rememberCoroutineScope()
 
-    val isThisActive = !mediaUri.isNullOrBlank() && activeUri == mediaUri
+    val isThisActive = !mediaUri.isNullOrBlank() && (
+        activeUri == mediaUri || (resolvedUrl != null && activeUri == resolvedUrl)
+    )
     val isPlaying = isThisActive && helperIsPlaying
     val progress = if (isThisActive) helperProgress else 0f
     val totalSec = if (isThisActive && helperDurationSec > 0) helperDurationSec else durationSec.coerceAtLeast(1)
 
     DisposableEffect(mediaUri) {
         onDispose {
-            if (isThisActive) {
+            val active = voiceRecorderHelper.activePlaybackUri.value
+            val matched = !mediaUri.isNullOrBlank() && (
+                active == mediaUri || (currentResolvedUrl != null && active == currentResolvedUrl)
+            )
+            if (matched) {
                 voiceRecorderHelper.stopPlayback()
             }
         }
@@ -265,8 +279,30 @@ fun VoiceWaveformPlayer(
         ) {
             IconButton(
                 onClick = {
+                    if (isLoadingAudio) return@IconButton
                     if (isPlaying) {
                         voiceRecorderHelper.pausePlayback()
+                    } else if (SupabaseVoiceNoteService.isStoragePath(mediaUri)) {
+                        localError = null
+                        isLoadingAudio = true
+                        val storagePath = mediaUri.orEmpty()
+                        scope.launch {
+                            val signedRes = SupabaseVoiceNoteService.createSignedPlaybackUrl(storagePath)
+                            isLoadingAudio = false
+                            signedRes.onSuccess { url ->
+                                resolvedUrl = url
+                                val started = voiceRecorderHelper.playAudioFile(
+                                    pathOrUrl = url,
+                                    onCompletion = { localError = null },
+                                    onError = { msg -> localError = msg }
+                                )
+                                if (!started && localError == null) {
+                                    localError = "Audio unavailable"
+                                }
+                            }.onFailure { err ->
+                                localError = err.localizedMessage ?: "Failed to load voice note"
+                            }
+                        }
                     } else {
                         localError = null
                         val started = voiceRecorderHelper.playAudioFile(
@@ -285,11 +321,19 @@ fun VoiceWaveformPlayer(
                     .clip(CircleShape)
                     .background(activeBarColor.copy(alpha = 0.14f))
             ) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
-                    tint = activeBarColor
-                )
+                if (isLoadingAudio) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = activeBarColor
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
+                        tint = activeBarColor
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(6.dp))
@@ -319,7 +363,7 @@ fun VoiceWaveformPlayer(
                             .height(32.dp)
                             .clickable {
                                 if (isThisActive) {
-                                    voiceRecorderHelper.seekTo(barFraction, mediaUri)
+                                    voiceRecorderHelper.seekTo(barFraction, resolvedUrl ?: mediaUri)
                                 }
                             },
                         contentAlignment = Alignment.Center

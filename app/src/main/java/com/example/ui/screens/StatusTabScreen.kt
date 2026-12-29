@@ -94,6 +94,20 @@ import com.example.ui.theme.StatusBackgroundColors
 import com.example.ui.theme.VibeBlue
 import com.example.ui.viewmodel.GroupedStatusUser
 import com.example.util.DateUtils
+import android.net.Uri
+import android.widget.VideoView
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.remote.StatusViewDto
+import com.example.data.remote.SupabaseStatusService
 import kotlinx.coroutines.delay
 
 @Composable
@@ -101,7 +115,10 @@ fun StatusTabScreen(
     groupedStatuses: List<GroupedStatusUser>,
     session: UserSessionPrefs,
     onCreateStatusClick: () -> Unit,
-    onOpenUserStories: (GroupedStatusUser) -> Unit
+    onOpenUserStories: (GroupedStatusUser) -> Unit,
+    isLoading: Boolean = false,
+    errorMessage: String? = null,
+    onRetry: () -> Unit = {}
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val myGroup = groupedStatuses.find {
@@ -146,6 +163,56 @@ fun StatusTabScreen(
                             tint = VibeBlue,
                             modifier = Modifier.size(28.dp)
                         )
+                    }
+                }
+            }
+
+            if (isLoading) {
+                item {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(50))
+                            .testTag("status_loading_indicator"),
+                        color = VibeBlue,
+                        trackColor = VibeBlue.copy(alpha = 0.2f)
+                    )
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                item {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("status_error_banner"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onRetry) {
+                                Text(
+                                    text = "Retry",
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -515,9 +582,12 @@ private fun StatusUserRow(
 @Composable
 fun CreateStatusScreen(
     onBack: () -> Unit,
-    onPostStatus: (String, String, String?, String, String) -> Unit
+    onPostStatus: (String, String, String?, String, String) -> Unit,
+    isPosting: Boolean = false,
+    errorMessage: String? = null
 ) {
-    BackHandler(onBack = onBack)
+    BackHandler(enabled = !isPosting, onBack = onBack)
+    val context = LocalContext.current
 
     var statusText by rememberSaveable { mutableStateOf("") }
     var caption by rememberSaveable { mutableStateOf("") }
@@ -565,21 +635,35 @@ fun CreateStatusScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(
+                    enabled = !isPosting,
                     onClick = {
                         photoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
                     }
                 ) {
-                    Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Pick photo", tint = Color.White)
+                    Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Pick photo or video", tint = Color.White)
                 }
-                IconButton(onClick = { fontIndex = (fontIndex + 1) % fontStyles.size }) {
+                IconButton(enabled = !isPosting, onClick = { fontIndex = (fontIndex + 1) % fontStyles.size }) {
                     Icon(Icons.Default.TextFields, contentDescription = "Cycle font", tint = Color.White)
                 }
-                IconButton(onClick = { colorIndex = (colorIndex + 1) % StatusBackgroundColors.size }) {
+                IconButton(enabled = !isPosting, onClick = { colorIndex = (colorIndex + 1) % StatusBackgroundColors.size }) {
                     Icon(Icons.Default.ColorLens, contentDescription = "Cycle background color", tint = Color.White)
                 }
             }
+        }
+
+        val selectedMime = remember(mediaUri) {
+            mediaUri?.let {
+                try {
+                    context.contentResolver.getType(Uri.parse(it))
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        val isSelectedVideo = remember(mediaUri, selectedMime) {
+            SupabaseStatusService.isVideoUriOrPath(mediaUri, selectedMime)
         }
 
         // Center Status Composer
@@ -591,15 +675,58 @@ fun CreateStatusScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (!mediaUri.isNullOrBlank()) {
-                AsyncImage(
-                    model = mediaUri,
-                    contentDescription = "Selected status photo",
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(240.dp)
-                        .clip(RoundedCornerShape(22.dp)),
-                    contentScale = ContentScale.Crop
-                )
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                ) {
+                    if (isSelectedVideo) {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Videocam,
+                                contentDescription = "Selected status video",
+                                tint = Color.White,
+                                modifier = Modifier.size(56.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Video selected (max 40 MB)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    } else {
+                        AsyncImage(
+                            model = mediaUri,
+                            contentDescription = "Selected status photo",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+                    if (!isPosting) {
+                        IconButton(
+                            onClick = { mediaUri = null },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                        ) {
+                            Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f)) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove selected media",
+                                    tint = Color.White,
+                                    modifier = Modifier.padding(6.dp).size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(14.dp))
             }
 
@@ -637,52 +764,86 @@ fun CreateStatusScreen(
         }
 
         // Bottom Caption & Post Bar
-        Row(
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedTextField(
-                value = caption,
-                onValueChange = { caption = it },
-                placeholder = { Text("Add a caption…", color = Color.White.copy(alpha = 0.7f)) },
-                singleLine = true,
-                shape = RoundedCornerShape(24.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedContainerColor = Color.Black.copy(alpha = 0.3f),
-                    unfocusedContainerColor = Color.Black.copy(alpha = 0.25f),
-                    focusedBorderColor = Color.White.copy(alpha = 0.5f),
-                    unfocusedBorderColor = Color.White.copy(alpha = 0.2f)
-                ),
-                modifier = Modifier.weight(1f)
-            )
-
-            FloatingActionButton(
-                onClick = {
-                    onPostStatus(
-                        statusText,
-                        caption,
-                        mediaUri,
-                        currentBgHex,
-                        currentFontStyle
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_status_error")
+                ) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
-                },
-                containerColor = VibeBlue,
-                contentColor = Color.White,
-                shape = CircleShape,
-                modifier = Modifier.testTag("publish_status_button")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Post status")
+                OutlinedTextField(
+                    value = caption,
+                    onValueChange = { caption = it },
+                    enabled = !isPosting,
+                    placeholder = { Text("Add a caption…", color = Color.White.copy(alpha = 0.7f)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedContainerColor = Color.Black.copy(alpha = 0.3f),
+                        unfocusedContainerColor = Color.Black.copy(alpha = 0.25f),
+                        focusedBorderColor = Color.White.copy(alpha = 0.5f),
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.2f)
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+
+                FloatingActionButton(
+                    onClick = {
+                        if (!isPosting) {
+                            onPostStatus(
+                                statusText,
+                                caption,
+                                mediaUri,
+                                currentBgHex,
+                                currentFontStyle
+                            )
+                        }
+                    },
+                    containerColor = VibeBlue,
+                    contentColor = Color.White,
+                    shape = CircleShape,
+                    modifier = Modifier.testTag("publish_status_button")
+                ) {
+                    if (isPosting) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    } else {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Post status")
+                    }
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatusStoryViewerScreen(
     group: GroupedStatusUser,
@@ -690,7 +851,11 @@ fun StatusStoryViewerScreen(
     onClose: () -> Unit,
     onStoryViewed: (String) -> Unit,
     onReactOrReply: (StatusStoryEntity, String) -> Unit,
-    onDeleteStory: (String) -> Unit
+    onDeleteStory: (String) -> Unit,
+    viewersByStoryId: Map<String, List<StatusViewDto>> = emptyMap(),
+    isViewersLoading: Boolean = false,
+    viewersError: String? = null,
+    onLoadViewers: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onClose)
 
@@ -703,13 +868,58 @@ fun StatusStoryViewerScreen(
     var currentIndex by remember { mutableIntStateOf(0) }
     val safeIndex = currentIndex.coerceIn(0, stories.lastIndex)
     val currentStory = stories[safeIndex]
+    val viewers = viewersByStoryId[currentStory.id].orEmpty()
+    val isOwner = currentStory.userId == currentUserId || currentStory.userId == "user_me"
+    val isVideo = remember(currentStory.mediaUri) {
+        SupabaseStatusService.isVideoUriOrPath(currentStory.mediaUri)
+    }
+
     var replyInput by remember { mutableStateOf("") }
     var progress by remember { mutableFloatStateOf(0f) }
+    var showViewersSheet by remember { mutableStateOf(false) }
 
-    LaunchedEffect(currentStory.id) {
-        onStoryViewed(currentStory.id)
+    var resolvedMediaUrl by remember(currentStory.id) { mutableStateOf<String?>(null) }
+    var isMediaLoading by remember(currentStory.id) { mutableStateOf(false) }
+    var mediaError by remember(currentStory.id) { mutableStateOf<String?>(null) }
+    var storyDurationMs by remember(currentStory.id) { mutableStateOf(if (isVideo) 15_000L else 5_000L) }
+
+    LaunchedEffect(currentStory.id, currentStory.mediaUri) {
+        val raw = currentStory.mediaUri
+        if (raw.isNullOrBlank()) {
+            resolvedMediaUrl = null
+            isMediaLoading = false
+            mediaError = null
+        } else if (SupabaseStatusService.isStoragePath(raw)) {
+            isMediaLoading = true
+            mediaError = null
+            val res = SupabaseStatusService.createSignedMediaUrl(raw)
+            res.onSuccess { url ->
+                resolvedMediaUrl = url
+                mediaError = null
+            }.onFailure { err ->
+                resolvedMediaUrl = null
+                mediaError = err.localizedMessage ?: "Unable to load status media"
+            }
+            isMediaLoading = false
+        } else {
+            resolvedMediaUrl = raw
+            isMediaLoading = false
+            mediaError = null
+        }
+    }
+
+    LaunchedEffect(currentStory.id, isOwner) {
+        if (isOwner) {
+            onLoadViewers(currentStory.id)
+        } else {
+            onStoryViewed(currentStory.id)
+        }
+    }
+
+    LaunchedEffect(currentStory.id, isMediaLoading, showViewersSheet, storyDurationMs) {
+        if (isMediaLoading || showViewersSheet) return@LaunchedEffect
         progress = 0f
-        val totalDurationMs = 5000L
+        val totalDurationMs = storyDurationMs.coerceAtLeast(3_000L)
         val tickMs = 50L
         var elapsed = 0L
         while (elapsed < totalDurationMs) {
@@ -839,15 +1049,75 @@ fun StatusStoryViewerScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (!currentStory.mediaUri.isNullOrBlank()) {
-                AsyncImage(
-                    model = currentStory.mediaUri,
-                    contentDescription = "Story image",
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(280.dp)
-                        .clip(RoundedCornerShape(24.dp)),
-                    contentScale = ContentScale.Crop
-                )
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color.Black.copy(alpha = 0.35f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        isMediaLoading -> {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier.testTag("status_media_loading")
+                            )
+                        }
+                        !mediaError.isNullOrBlank() -> {
+                            Text(
+                                text = mediaError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.9f),
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .padding(16.dp)
+                                    .testTag("status_media_error")
+                            )
+                        }
+                        resolvedMediaUrl != null && isVideo -> {
+                            AndroidView(
+                                factory = { ctx ->
+                                    VideoView(ctx).apply {
+                                        setOnPreparedListener { mp ->
+                                            val dur = mp.duration.toLong()
+                                            if (dur in 1_000L..60_000L) {
+                                                storyDurationMs = dur
+                                            }
+                                            mp.isLooping = false
+                                            start()
+                                        }
+                                        setOnErrorListener { _, _, _ ->
+                                            mediaError = "Could not play this video status."
+                                            true
+                                        }
+                                    }
+                                },
+                                update = { vv ->
+                                    val target = resolvedMediaUrl
+                                    if (target != null && vv.tag != target) {
+                                        vv.tag = target
+                                        vv.setVideoURI(Uri.parse(target))
+                                    }
+                                },
+                                onRelease = { vv ->
+                                    vv.stopPlayback()
+                                },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("status_video_view")
+                            )
+                        }
+                        resolvedMediaUrl != null -> {
+                            AsyncImage(
+                                model = resolvedMediaUrl,
+                                contentDescription = "Story image",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
@@ -891,27 +1161,46 @@ fun StatusStoryViewerScreen(
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Visibility,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.8f),
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "${currentStory.viewerIds().size} views",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White.copy(alpha = 0.85f)
-                )
-                if (currentStory.reactionsList().isNotEmpty()) {
-                    Text(
-                        text = "• ${currentStory.reactionsList().joinToString(" ")}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White
-                    )
+            if (isOwner || currentStory.reactionsList().isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = if (isOwner) {
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                showViewersSheet = true
+                                onLoadViewers(currentStory.id)
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("status_viewers_button")
+                    } else {
+                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    }
+                ) {
+                    if (isOwner) {
+                        Icon(
+                            imageVector = Icons.Default.Visibility,
+                            contentDescription = "Viewers",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        val countLabel = if (isViewersLoading && viewers.isEmpty()) "…" else viewers.size.toString()
+                        Text(
+                            text = "$countLabel views",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.9f)
+                        )
+                    }
+                    if (currentStory.reactionsList().isNotEmpty()) {
+                        val prefix = if (isOwner) "• " else ""
+                        Text(
+                            text = "$prefix${currentStory.reactionsList().joinToString(" ")}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
+                        )
+                    }
                 }
             }
 
@@ -978,6 +1267,104 @@ fun StatusStoryViewerScreen(
                         contentDescription = "Send status reply",
                         tint = Color.White
                     )
+                }
+            }
+        }
+
+        if (showViewersSheet && isOwner) {
+            ModalBottomSheet(
+                onDismissRequest = { showViewersSheet = false }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .navigationBarsPadding()
+                ) {
+                    Text(
+                        text = "Viewed by (${viewers.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    when {
+                        isViewersLoading -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                        !viewersError.isNullOrBlank() -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = viewersError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    textAlign = TextAlign.Center
+                                )
+                                TextButton(onClick = { onLoadViewers(currentStory.id) }) {
+                                    Text("Retry")
+                                }
+                            }
+                        }
+                        viewers.isEmpty() -> {
+                            Text(
+                                text = "No one has viewed this status yet.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 20.dp)
+                            )
+                        }
+                        else -> {
+                            viewers.forEach { viewer ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    VibeAvatar(
+                                        name = viewer.viewerName,
+                                        avatarColorHex = "#2563EB",
+                                        avatarUri = null,
+                                        size = 40.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = viewer.viewerName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (viewer.viewerHandle.isNotBlank()) {
+                                            Text(
+                                                text = "@${viewer.viewerHandle.removePrefix("@")}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = DateUtils.formatRelativeTime(viewer.viewedAtMillis),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
                 }
             }
         }

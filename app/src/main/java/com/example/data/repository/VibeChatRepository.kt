@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import com.example.data.local.ConversationEntity
+import com.example.data.local.LatestMessageStatus
 import com.example.data.local.MessageEntity
 import com.example.data.local.SeedDataFactory
 import com.example.data.local.StatusStoryEntity
@@ -20,6 +21,7 @@ import com.example.data.remote.SupabaseStatusDto
 import com.example.data.remote.SupabaseUserDto
 import com.example.data.remote.SupabaseUserTableDto
 import com.example.data.remote.SupabaseVerifyOtpRequest
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -49,6 +51,35 @@ class VibeChatRepository(
     }
     val starredMessagesFlow: Flow<List<MessageEntity>> = dao.observeStarredMessages()
 
+    val latestMessageStatusesFlow: Flow<Map<String, LatestMessageStatus>> =
+        dao.observeLatestMessageStatuses().map { rows ->
+            val result = mutableMapOf<String, LatestMessageStatus>()
+            rows.forEach { row ->
+                val prev = result[row.conversationId]
+                if (
+                    prev == null ||
+                    row.createdAtMillis > prev.createdAtMillis ||
+                    (row.createdAtMillis == prev.createdAtMillis &&
+                        deliveryStatusRank(row.deliveryStatus) > deliveryStatusRank(prev.deliveryStatus))
+                ) {
+                    result[row.conversationId] = row
+                }
+            }
+            result
+        }
+
+    private fun deliveryStatusRank(status: String?): Int = when (status?.uppercase()) {
+        "READ" -> 2
+        "DELIVERED" -> 1
+        else -> 0
+    }
+
+    private fun mergeDeliveryStatus(existing: String?, incoming: String?): String {
+        val existingNorm = existing?.uppercase().takeIf { it == "READ" || it == "DELIVERED" || it == "SENT" } ?: "SENT"
+        val incomingNorm = incoming?.uppercase().takeIf { it == "READ" || it == "DELIVERED" || it == "SENT" } ?: "SENT"
+        return if (deliveryStatusRank(existingNorm) >= deliveryStatusRank(incomingNorm)) existingNorm else incomingNorm
+    }
+
     fun observeContacts(currentUserId: String): Flow<List<UserProfileEntity>> =
         dao.observeContacts(currentUserId)
 
@@ -59,7 +90,7 @@ class VibeChatRepository(
         dao.observeConversationById(conversationId)
 
     fun observeActiveStatuses(): Flow<List<StatusStoryEntity>> =
-        dao.observeActiveStatusStories(System.currentTimeMillis() - 86_400_000L)
+        dao.observeActiveStatusStories(System.currentTimeMillis())
 
     suspend fun ensureSeededForUser(
         userId: String,
@@ -132,25 +163,6 @@ class VibeChatRepository(
         dao.deleteLegacyMockMessages()
         dao.deleteLegacyMockProfiles()
         dao.deleteLegacyMockStatuses()
-
-        // Clean up any direct conversations where the other participant is NOT a saved contact
-        val allConvs = dao.getAllConversationsOnce()
-        allConvs.forEach { conv ->
-            if (!conv.isGroup) {
-                val isSelf = conv.id.startsWith("conv_self_") || conv.name.endsWith("(You)")
-                if (!isSelf) {
-                    val participants = conv.participantIds()
-                    val profiles = participants.mapNotNull { pid ->
-                        dao.getProfileById(pid) ?: dao.getProfileByEmail(pid)
-                    }
-                    val hasSavedContact = profiles.any { it.isSavedContact }
-                    if (!hasSavedContact) {
-                        dao.clearMessagesForConversation(conv.id)
-                        dao.deleteConversation(conv.id)
-                    }
-                }
-            }
-        }
 
         // Clean up any status stories of users who are NOT saved contacts and NOT current user
         val allStories = dao.getAllStatusStoriesOnce()
@@ -235,7 +247,9 @@ class VibeChatRepository(
                 val username = (meta["username"] as? String)
                     ?: matchedProfile?.username
                     ?: inputHandle.ifBlank { cleanEmail.substringBefore("@").replace(".", "_") }
-                val avatarColor = (meta["avatar_color"] as? String) ?: matchedProfile?.avatarColor ?: "#10B981"
+                val avatarColor = (meta["avatar_color"] as? String) ?: matchedProfile?.avatarColor ?: "#0066E6"
+                val avatarUrl = ((meta["avatar_url"] as? String) ?: (meta["picture"] as? String) ?: matchedProfile?.avatarUri)
+                    ?.takeIf { it.isNotBlank() && it != "null" }
                 val bio = (meta["bio"] as? String) ?: matchedProfile?.bio ?: "Hey there! I'm vibing on VibeChat ✨"
 
                 SupabaseClientManager.currentAccessToken = body.accessToken
@@ -247,7 +261,8 @@ class VibeChatRepository(
                         username = username,
                         displayName = displayName,
                         bio = bio,
-                        avatarColor = avatarColor
+                        avatarColor = avatarColor,
+                        avatarUri = avatarUrl
                     )
                 )
                 syncWithSupabase(uid, cleanEmail)
@@ -263,7 +278,8 @@ class VibeChatRepository(
                         accessToken = body.accessToken,
                         refreshToken = body.refreshToken,
                         isCloudAuthenticated = true,
-                        statusMessage = "Signed in successfully"
+                        statusMessage = "Signed in successfully",
+                        avatarUri = avatarUrl
                     )
                 )
             } else {
@@ -761,6 +777,7 @@ class VibeChatRepository(
 
     suspend fun signInWithGoogle(
         idToken: String,
+        rawNonce: String,
         googleEmail: String,
         googleDisplayName: String,
         googleAvatarUri: String? = null
@@ -773,124 +790,88 @@ class VibeChatRepository(
         }
         val generatedUsername = cleanEmail.substringBefore("@").replace(".", "_")
 
-        val api = SupabaseClientManager.api
-        if (api != null && idToken.isNotBlank()) {
-            try {
-                val response = api.signInWithIdToken(
-                    request = SupabaseIdTokenSignInRequest(
-                        provider = "google",
-                        idToken = idToken
-                    )
-                )
-                if (response.isSuccessful && response.body() != null) {
-                    val auth = response.body()!!
-                    val remoteUid = auth.user?.id ?: auth.id ?: ("user_google_" + UUID.randomUUID().toString().take(8))
-                    val remoteEmail = auth.user?.email ?: auth.email ?: cleanEmail
-                    val userMetadata = auth.user?.userMetadata
-                    val remoteName = (userMetadata?.get("full_name") as? String)
-                        ?: (userMetadata?.get("name") as? String)
-                        ?: defaultName
-                    val remoteAvatar = (userMetadata?.get("avatar_url") as? String) ?: googleAvatarUri
-
-                    SupabaseClientManager.currentAccessToken = auth.accessToken
-
-                    val resolvedUsername = (userMetadata?.get("username") as? String)
-                        ?: (if (remoteEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "miebaka" else generatedUsername)
-                    val resolvedColor = (userMetadata?.get("avatar_color") as? String)
-                        ?: (if (remoteEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "#00897B" else "#4285F4")
-
-                    SupabaseClientManager.currentAccessToken = auth.accessToken
-
-                    val entity = UserProfileEntity(
-                        id = remoteUid,
-                        email = remoteEmail,
-                        username = resolvedUsername,
-                        displayName = remoteName,
-                        bio = "Connected via Google Sign-In ✨",
-                        avatarColor = resolvedColor,
-                        avatarUri = remoteAvatar,
-                        isOnline = true
-                    )
-                    ensureSeededForUser(
-                        userId = remoteUid,
-                        email = remoteEmail,
-                        displayName = remoteName,
-                        username = resolvedUsername,
-                        bio = "Connected via Google Sign-In ✨",
-                        avatarColor = resolvedColor
-                    )
-                    pushProfileToSupabase(entity, remoteAvatar)
-                    syncWithSupabase(remoteUid, remoteEmail)
-
-                    return@withContext Result.success(
-                        AuthResultData(
-                            userId = remoteUid,
-                            email = remoteEmail,
-                            displayName = remoteName,
-                            username = resolvedUsername,
-                            bio = "Connected via Google Sign-In ✨",
-                            avatarColor = resolvedColor,
-                            accessToken = auth.accessToken,
-                            refreshToken = auth.refreshToken,
-                            isCloudAuthenticated = true,
-                            statusMessage = "Welcome, $remoteName! Signed in with Google."
-                        )
-                    )
-                }
-            } catch (_: Exception) {
-                // If remote token verification through edge function requires specific backend configuration,
-                // fall through to establish local session with verified Google Identity.
-            }
+        if (idToken.isBlank()) {
+            return@withContext Result.failure(Exception("Google did not return an ID token. Please try again."))
         }
+        val api = SupabaseClientManager.api
+            ?: return@withContext Result.failure(Exception("Cloud service is not initialized."))
 
-        // Verified Google user session fallback
-        val existing = dao.getProfileByEmail(cleanEmail)
-        val uid = existing?.id ?: ("user_g_" + UUID.randomUUID().toString().take(8))
-        val profileName = existing?.displayName ?: defaultName
-        val profileUsername = existing?.username
-            ?: (if (cleanEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "miebaka" else generatedUsername)
-        val profileColor = existing?.avatarColor
-            ?: (if (cleanEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "#00897B" else "#4285F4")
-        val profileBio = existing?.bio ?: "Connected via Google Sign-In ✨"
-
-        val entity = UserProfileEntity(
-            id = uid,
-            email = cleanEmail,
-            username = profileUsername,
-            displayName = profileName,
-            bio = profileBio,
-            avatarColor = profileColor,
-            avatarUri = googleAvatarUri ?: existing?.avatarUri,
-            isOnline = true
-        )
-        ensureSeededForUser(
-            userId = uid,
-            email = cleanEmail,
-            displayName = profileName,
-            username = profileUsername,
-            bio = profileBio,
-            avatarColor = profileColor
-        )
-        pushProfileToSupabase(entity, googleAvatarUri)
-        syncWithSupabase(uid, cleanEmail)
-
-        val sessionToken = if (idToken.isNotBlank()) idToken else "g_session_${UUID.randomUUID()}"
-        SupabaseClientManager.currentAccessToken = sessionToken
-
-        Result.success(
-            AuthResultData(
-                userId = uid,
-                email = cleanEmail,
-                displayName = profileName,
-                username = profileUsername,
-                bio = profileBio,
-                avatarColor = profileColor,
-                accessToken = sessionToken,
-                isCloudAuthenticated = api != null,
-                statusMessage = "Welcome, $profileName! Signed in with Google.",
-                avatarUri = entity.avatarUri
+        try {
+            val response = api.signInWithIdToken(
+                request = SupabaseIdTokenSignInRequest(
+                    provider = "google",
+                    idToken = idToken,
+                    nonce = rawNonce.ifBlank { null }
+                )
             )
-        )
+            if (!response.isSuccessful || response.body() == null) {
+                val errMsg = SupabaseClientManager.parseSupabaseErrorMessage(
+                    response.errorBody()?.string(),
+                    "Google sign-in failed. Please try again."
+                )
+                return@withContext Result.failure(Exception(errMsg))
+            }
+
+            val auth = response.body()!!
+            val accessToken = auth.accessToken?.takeIf { it.isNotBlank() }
+                ?: return@withContext Result.failure(Exception("Google sign-in did not return a session token."))
+
+            val remoteUid = auth.user?.id?.takeIf { it.isNotBlank() }
+                ?: auth.id?.takeIf { it.isNotBlank() }
+                ?: return@withContext Result.failure(Exception("Google sign-in did not return a user ID."))
+            val remoteEmail = auth.user?.email ?: auth.email ?: cleanEmail
+            val userMetadata = auth.user?.userMetadata
+            val remoteName = (userMetadata?.get("full_name") as? String)
+                ?: (userMetadata?.get("name") as? String)
+                ?: defaultName
+            val remoteAvatar = (userMetadata?.get("avatar_url") as? String) ?: googleAvatarUri
+
+            val resolvedUsername = (userMetadata?.get("username") as? String)
+                ?: (if (remoteEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "miebaka" else generatedUsername)
+            val resolvedColor = (userMetadata?.get("avatar_color") as? String)
+                ?: (if (remoteEmail.equals("danikalthom@gmail.com", ignoreCase = true)) "#00897B" else "#4285F4")
+
+            SupabaseClientManager.currentAccessToken = accessToken
+
+            val entity = UserProfileEntity(
+                id = remoteUid,
+                email = remoteEmail,
+                username = resolvedUsername,
+                displayName = remoteName,
+                bio = "Connected via Google Sign-In ✨",
+                avatarColor = resolvedColor,
+                avatarUri = remoteAvatar,
+                isOnline = true
+            )
+            ensureSeededForUser(
+                userId = remoteUid,
+                email = remoteEmail,
+                displayName = remoteName,
+                username = resolvedUsername,
+                bio = "Connected via Google Sign-In ✨",
+                avatarColor = resolvedColor
+            )
+            pushProfileToSupabase(entity, remoteAvatar)
+            syncWithSupabase(remoteUid, remoteEmail)
+
+            Result.success(
+                AuthResultData(
+                    userId = remoteUid,
+                    email = remoteEmail,
+                    displayName = remoteName,
+                    username = resolvedUsername,
+                    bio = "Connected via Google Sign-In ✨",
+                    avatarColor = resolvedColor,
+                    accessToken = accessToken,
+                    refreshToken = auth.refreshToken,
+                    isCloudAuthenticated = true,
+                    statusMessage = "Welcome, $remoteName! Signed in with Google.",
+                    avatarUri = remoteAvatar
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Google sign-in failed. Please check your connection and try again."))
+        }
     }
 
     suspend fun signInWithSupabaseOAuthTokens(
@@ -1108,44 +1089,48 @@ class VibeChatRepository(
                 }
             }
 
-            // 5. Pull Statuses (Only for current user or contacts that have been searched & added)
-            val statusResp = api.getStatuses()
-            if (statusResp.isSuccessful) {
-                val savedProfiles = dao.getAllProfilesOnce().filter { it.isSavedContact }
-                val savedIds = savedProfiles.map { it.id }.toSet()
-                val savedEmails = savedProfiles.map { it.email.lowercase() }.filter { it.isNotBlank() }.toSet()
-                val savedHandles = savedProfiles.map { it.username.lowercase().removePrefix("@") }.filter { it.isNotBlank() }.toSet()
+            // 5. Pull Statuses via SupabaseStatusService (RLS enforces 24h expiry, 1-on-1 contacts & bilateral blocks)
+            if (!SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                syncStatusesFromSupabase()
+            } else {
+                val statusResp = api.getStatuses()
+                if (statusResp.isSuccessful) {
+                    val savedProfiles = dao.getAllProfilesOnce().filter { it.isSavedContact }
+                    val savedIds = savedProfiles.map { it.id }.toSet()
+                    val savedEmails = savedProfiles.map { it.email.lowercase() }.filter { it.isNotBlank() }.toSet()
+                    val savedHandles = savedProfiles.map { it.username.lowercase().removePrefix("@") }.filter { it.isNotBlank() }.toSet()
 
-                val remoteStatuses = statusResp.body().orEmpty().mapNotNull { dto ->
-                    val isMine = dto.userId == currentUserId ||
-                        dto.userId == "user_me" ||
-                        (currentUserEmail.isNotBlank() && dto.userId.equals(currentUserEmail, ignoreCase = true))
-                    val storyHandle = dto.userHandle.lowercase().removePrefix("@")
-                    val isSavedContact = savedIds.contains(dto.userId) ||
-                        savedEmails.contains(dto.userId.lowercase()) ||
-                        savedHandles.contains(storyHandle)
+                    val remoteStatuses = statusResp.body().orEmpty().mapNotNull { dto ->
+                        val isMine = dto.userId == currentUserId ||
+                            dto.userId == "user_me" ||
+                            (currentUserEmail.isNotBlank() && dto.userId.equals(currentUserEmail, ignoreCase = true))
+                        val storyHandle = dto.userHandle.lowercase().removePrefix("@")
+                        val isSavedContact = savedIds.contains(dto.userId) ||
+                            savedEmails.contains(dto.userId.lowercase()) ||
+                            savedHandles.contains(storyHandle)
 
-                    if (isMine || isSavedContact) {
-                        StatusStoryEntity(
-                            id = dto.id,
-                            userId = dto.userId,
-                            userName = dto.userName,
-                            userHandle = dto.userHandle,
-                            userAvatarColor = dto.userAvatarColor,
-                            content = dto.content,
-                            caption = dto.caption,
-                            mediaUri = dto.mediaUri,
-                            backgroundColor = dto.backgroundColor,
-                            fontStyle = dto.fontStyle,
-                            createdAtMillis = dto.createdAtMillis,
-                            expiresAtMillis = dto.expiresAtMillis,
-                            viewerIdsCsv = dto.viewerIdsCsv,
-                            reactionsCsv = dto.reactionsCsv
-                        )
-                    } else null
-                }
-                if (remoteStatuses.isNotEmpty()) {
-                    dao.upsertStatusStories(remoteStatuses)
+                        if (isMine || isSavedContact) {
+                            StatusStoryEntity(
+                                id = dto.id,
+                                userId = dto.userId,
+                                userName = dto.userName,
+                                userHandle = dto.userHandle,
+                                userAvatarColor = dto.userAvatarColor,
+                                content = dto.content,
+                                caption = dto.caption,
+                                mediaUri = dto.mediaUri,
+                                backgroundColor = dto.backgroundColor,
+                                fontStyle = dto.fontStyle,
+                                createdAtMillis = dto.createdAtMillis,
+                                expiresAtMillis = dto.expiresAtMillis,
+                                viewerIdsCsv = dto.viewerIdsCsv,
+                                reactionsCsv = dto.reactionsCsv
+                            )
+                        } else null
+                    }
+                    if (remoteStatuses.isNotEmpty()) {
+                        dao.upsertStatusStories(remoteStatuses)
+                    }
                 }
             }
 
@@ -1191,6 +1176,10 @@ class VibeChatRepository(
 
     suspend fun pushProfileToSupabase(profile: UserProfileEntity, remoteAvatarUrl: String? = null) {
         val api = SupabaseClientManager.api ?: return
+        val candidateUrl = remoteAvatarUrl ?: profile.avatarUri
+        val safeRemoteAvatarUrl = candidateUrl?.takeIf {
+            it.startsWith("http://") || it.startsWith("https://")
+        }
         try {
             api.upsertProfile(
                 SupabaseProfileDto(
@@ -1200,7 +1189,7 @@ class VibeChatRepository(
                     displayName = profile.displayName,
                     bio = profile.bio,
                     avatarColor = profile.avatarColor,
-                    avatarUrl = remoteAvatarUrl ?: profile.avatarUri,
+                    avatarUrl = safeRemoteAvatarUrl,
                     statusText = profile.statusText,
                     isOnline = profile.isOnline,
                     lastSeenMillis = profile.lastSeenMillis
@@ -1217,7 +1206,7 @@ class VibeChatRepository(
                     username = profile.username,
                     fullName = profile.displayName,
                     bio = profile.bio,
-                    avatarUrl = remoteAvatarUrl ?: profile.avatarUri
+                    avatarUrl = safeRemoteAvatarUrl
                 )
             )
         } catch (_: Exception) {
@@ -1416,6 +1405,16 @@ class VibeChatRepository(
                     body = mapOf("delivery_status" to "READ")
                 )
             } catch (_: Exception) {}
+        }
+    }
+
+    suspend fun markOutgoingMessagesAsReadUpTo(
+        conversationId: String,
+        currentUserId: String,
+        readUpToMillis: Long
+    ) = withContext(Dispatchers.IO) {
+        if (conversationId.isNotBlank() && currentUserId.isNotBlank() && readUpToMillis > 0L) {
+            dao.markOutgoingMessagesAsReadUpTo(conversationId, currentUserId, readUpToMillis)
         }
     }
 
@@ -1814,9 +1813,85 @@ class VibeChatRepository(
         pushConversationToSupabase(updated)
     }
 
-    // --- Status Story Operations ---
+    // --- Status Story Operations (Supabase RLS + private status-media bucket) ---
+
+    private fun mapStatusDtoToEntity(
+        dto: com.example.data.remote.StatusRowDto,
+        existing: StatusStoryEntity?,
+        reactionsFromTable: List<com.example.data.remote.StatusReactionDto>? = null
+    ): StatusStoryEntity = StatusStoryEntity(
+        id = dto.id,
+        userId = dto.userId,
+        userName = dto.userName,
+        userHandle = dto.userHandle,
+        userAvatarColor = dto.userAvatarColor,
+        content = dto.content,
+        caption = dto.caption,
+        mediaUri = dto.mediaPath,
+        backgroundColor = dto.backgroundColor,
+        fontStyle = dto.fontStyle,
+        createdAtMillis = dto.createdAtMillis,
+        expiresAtMillis = dto.expiresAtMillis,
+        viewerIdsCsv = "",
+        reactionsCsv = reactionsFromTable
+            ?.map { it.emoji }
+            ?.takeLast(12)
+            ?.joinToString(",")
+            ?: existing?.reactionsCsv.orEmpty(),
+        isViewedByMe = existing?.isViewedByMe ?: false
+    )
+
+    suspend fun syncStatusesFromSupabase(): Result<List<StatusStoryEntity>> = withContext(Dispatchers.IO) {
+        val result = com.example.data.remote.SupabaseStatusService.fetchActiveStatuses()
+        result.map { remoteDtos ->
+            val now = System.currentTimeMillis()
+            val existingAll = dao.getAllStatusStoriesOnce()
+            val existingById = existingAll.associateBy { it.id }
+            val activeDtos = remoteDtos.filter { it.expiresAtMillis > now }
+            val activeIds = activeDtos.map { it.id }.toSet()
+
+            // Load reactions from the dedicated status_reactions table (gracefully ignored if SQL not yet run)
+            val reactionsByStatus = com.example.data.remote.SupabaseStatusService
+                .fetchStatusReactions(activeIds.toList())
+                .getOrNull()
+
+            val activeEntities = activeDtos.map { dto ->
+                mapStatusDtoToEntity(
+                    dto = dto,
+                    existing = existingById[dto.id],
+                    reactionsFromTable = reactionsByStatus?.let { it[dto.id].orEmpty() }
+                )
+            }
+
+            // Remove expired, deleted, or newly blocked statuses from local cache
+            existingAll.forEach { local ->
+                if (local.expiresAtMillis <= now || local.id !in activeIds) {
+                    dao.deleteStatusById(local.id)
+                }
+            }
+            if (activeEntities.isNotEmpty()) {
+                dao.upsertStatusStories(activeEntities)
+            }
+            activeEntities
+        }
+    }
+
+    suspend fun upsertRemoteStatus(dto: com.example.data.remote.StatusRowDto) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        if (dto.expiresAtMillis <= now) {
+            dao.deleteStatusById(dto.id)
+            return@withContext
+        }
+        val existing = dao.getStatusById(dto.id)
+        dao.upsertStatusStory(mapStatusDtoToEntity(dto, existing))
+    }
+
+    suspend fun removeStatusLocally(statusId: String) = withContext(Dispatchers.IO) {
+        dao.deleteStatusById(statusId)
+    }
 
     suspend fun createStatusStory(
+        context: Context,
         userId: String,
         userName: String,
         userHandle: String,
@@ -1826,55 +1901,132 @@ class VibeChatRepository(
         mediaUri: String?,
         backgroundColor: String,
         fontStyle: String
-    ): StatusStoryEntity = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val story = StatusStoryEntity(
-            id = "status_${UUID.randomUUID().toString().take(8)}",
+    ): Result<StatusStoryEntity> = withContext(Dispatchers.IO) {
+        var uploadedPath: String? = null
+        var mediaType = com.example.data.remote.SupabaseStatusService.MEDIA_TYPE_TEXT
+
+        if (!mediaUri.isNullOrBlank()) {
+            val uploadRes = com.example.data.remote.SupabaseStatusService.uploadStatusMedia(
+                context = context,
+                userId = userId,
+                mediaUriString = mediaUri
+            )
+            val uploaded = uploadRes.getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+            uploadedPath = uploaded.objectPath
+            mediaType = uploaded.mediaType
+        }
+
+        val createRes = com.example.data.remote.SupabaseStatusService.createStatus(
             userId = userId,
             userName = userName,
-            userHandle = if (userHandle.startsWith("@")) userHandle else "@$userHandle",
+            userHandle = userHandle,
             userAvatarColor = userAvatarColor,
-            content = content.trim(),
-            caption = caption.trim(),
-            mediaUri = mediaUri,
+            content = content,
+            caption = caption,
+            mediaPath = uploadedPath,
+            mediaType = mediaType,
             backgroundColor = backgroundColor,
-            fontStyle = fontStyle,
-            createdAtMillis = now,
-            expiresAtMillis = now + 86_400_000L,
-            viewerIdsCsv = userId,
-            reactionsCsv = "",
-            isViewedByMe = true
+            fontStyle = fontStyle
         )
-        dao.upsertStatusStory(story)
-        pushStatusToSupabase(story)
-        story
+
+        val createdDto = createRes.getOrElse { err ->
+            if (uploadedPath != null) {
+                com.example.data.remote.SupabaseStatusService.deleteStatusMedia(uploadedPath)
+            }
+            return@withContext Result.failure(err)
+        }
+
+        val entity = mapStatusDtoToEntity(createdDto, null).copy(isViewedByMe = true)
+        dao.upsertStatusStory(entity)
+        Result.success(entity)
     }
 
-    suspend fun markStatusViewed(statusId: String, viewerId: String) = withContext(Dispatchers.IO) {
+    suspend fun markStatusViewed(
+        statusId: String,
+        viewerId: String,
+        viewerName: String = "",
+        viewerHandle: String = ""
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val story = dao.getStatusById(statusId)
+        val isOwner = story != null && (story.userId.equals(viewerId, ignoreCase = true) || story.userId == "user_me")
+        if (story != null && !story.isViewedByMe) {
+            dao.upsertStatusStory(story.copy(viewerIdsCsv = "", isViewedByMe = true))
+        }
+        if (isOwner) {
+            return@withContext Result.success(Unit)
+        }
+        com.example.data.remote.SupabaseStatusService.recordStatusView(
+            statusId = statusId,
+            viewerId = viewerId,
+            viewerName = viewerName,
+            viewerHandle = viewerHandle
+        )
+    }
+
+    suspend fun fetchStatusViewers(statusId: String): Result<List<com.example.data.remote.StatusViewDto>> =
+        withContext(Dispatchers.IO) {
+            com.example.data.remote.SupabaseStatusService.fetchStatusViewers(statusId)
+        }
+
+    suspend fun refreshStatusReactions(statusId: String) = withContext(Dispatchers.IO) {
         val story = dao.getStatusById(statusId) ?: return@withContext
-        val viewers = (story.viewerIds() + viewerId).distinct().joinToString(",")
-        val updated = story.copy(viewerIdsCsv = viewers, isViewedByMe = true)
-        dao.upsertStatusStory(updated)
-        pushStatusToSupabase(updated)
+        val reactions = com.example.data.remote.SupabaseStatusService
+            .fetchStatusReactionsForStatus(statusId)
+            .getOrNull()
+            ?: return@withContext
+        dao.upsertStatusStory(
+            story.copy(
+                viewerIdsCsv = "",
+                reactionsCsv = reactions.map { it.emoji }.takeLast(12).joinToString(",")
+            )
+        )
     }
 
     suspend fun addReactionToStatus(
         statusId: String,
+        userId: String,
         emoji: String
-    ) = withContext(Dispatchers.IO) {
-        val story = dao.getStatusById(statusId) ?: return@withContext
-        val reactions = (story.reactionsList() + emoji).takeLast(12).joinToString(",")
-        val updated = story.copy(reactionsCsv = reactions, isViewedByMe = true)
-        dao.upsertStatusStory(updated)
-        pushStatusToSupabase(updated)
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val remoteRes = com.example.data.remote.SupabaseStatusService.upsertStatusReaction(
+            statusId = statusId,
+            userId = userId,
+            emoji = emoji
+        )
+        remoteRes.onSuccess {
+            val refreshed = com.example.data.remote.SupabaseStatusService
+                .fetchStatusReactionsForStatus(statusId)
+                .getOrNull()
+            val story = dao.getStatusById(statusId)
+            if (story != null) {
+                val reactionsCsv = refreshed
+                    ?.map { it.emoji }
+                    ?.takeLast(12)
+                    ?.joinToString(",")
+                    ?: (story.reactionsList() + emoji.trim()).takeLast(12).joinToString(",")
+                dao.upsertStatusStory(
+                    story.copy(
+                        viewerIdsCsv = "",
+                        reactionsCsv = reactionsCsv,
+                        isViewedByMe = true
+                    )
+                )
+            }
+        }
+        remoteRes
     }
 
-    suspend fun deleteStatusStory(statusId: String) = withContext(Dispatchers.IO) {
-        dao.deleteStatusById(statusId)
-        try {
-            SupabaseClientManager.api?.deleteStatus("eq.$statusId")
-        } catch (_: Exception) {
+    suspend fun deleteStatusStory(statusId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val existing = dao.getStatusById(statusId)
+        val deleteRes = com.example.data.remote.SupabaseStatusService.deleteStatus(
+            statusId = statusId,
+            mediaPath = existing?.mediaUri
+        )
+        deleteRes.onSuccess {
+            dao.deleteStatusById(statusId)
         }
+        deleteRes
     }
 
     // --- Contact Operations ---
@@ -1956,6 +2108,12 @@ class VibeChatRepository(
         pushProfileToSupabase(updated, remoteAvatarUrl)
     }
 
+    suspend fun updateLocalProfileAvatar(userId: String, avatarUrl: String?) = withContext(Dispatchers.IO) {
+        if (userId.isBlank()) return@withContext
+        val existing = dao.getProfileById(userId) ?: return@withContext
+        dao.upsertProfile(existing.copy(avatarUri = avatarUrl))
+    }
+
     // --- Supabase Chat (Exact RPC & Table Contract) Helpers ---
 
     suspend fun syncChatRoomsFromSupabase(
@@ -1967,8 +2125,9 @@ class VibeChatRepository(
             .map { it.trim().removePrefix("@").lowercase() }
             .filter { it.isNotBlank() }
             .toSet()
-        val res = com.example.data.remote.SupabaseChatService.fetchVisibleRooms(currentUserId, selfLabels)
-        res.onSuccess { rooms ->
+        val res = com.example.data.remote.SupabaseChatService.fetchVisibleRoomsWithMessages(currentUserId, selfLabels)
+        res.onSuccess { payload ->
+            val rooms = payload.rooms
             rooms.forEach { room ->
                 if (!room.otherUserId.isNullOrBlank()) {
                     val existingPeer = dao.getProfileById(room.otherUserId)
@@ -1977,18 +2136,21 @@ class VibeChatRepository(
                             id = room.otherUserId,
                             email = "",
                             username = room.otherUsername.orEmpty(),
-                            displayName = room.name
+                            displayName = room.name,
+                            avatarUri = room.otherAvatarUrl
                         )).copy(
                             username = room.otherUsername?.takeIf { it.isNotBlank() } ?: existingPeer?.username.orEmpty(),
                             displayName = room.name.takeIf { it.isNotBlank() } ?: existingPeer?.displayName ?: "Chat",
-                            isSavedContact = true
+                            avatarUri = room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingPeer?.avatarUri,
+                            isSavedContact = existingPeer?.isSavedContact ?: false
                         )
                     )
                 }
                 val existingConv = dao.getConversationById(room.roomId)
-                val participantCsv = listOfNotNull(currentUserId.takeIf { it.isNotBlank() }, room.otherUserId)
-                    .distinct()
-                    .joinToString(",")
+                val participantCsv = listOfNotNull(
+                    currentUserId.takeIf { it.isNotBlank() },
+                    room.otherUserId?.takeIf { it.isNotBlank() }
+                ).distinct().joinToString(",")
                 val existingIsSelfNamed = existingConv != null && !room.isGroup &&
                     selfLabels.contains(existingConv.name.trim().removePrefix("@").lowercase())
                 val resolvedName = room.name
@@ -1998,6 +2160,7 @@ class VibeChatRepository(
                             (room.isGroup || !selfLabels.contains(it.trim().removePrefix("@").lowercase()))
                     }
                     ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
+                    ?: room.otherUsername?.takeIf { it.isNotBlank() }
                     ?: "Chat"
                 dao.upsertConversation(
                     (existingConv ?: ConversationEntity(
@@ -2005,20 +2168,71 @@ class VibeChatRepository(
                         name = resolvedName,
                         isGroup = room.isGroup,
                         avatarColor = "#0066E6",
+                        avatarUri = room.otherAvatarUrl,
                         participantIdsCsv = participantCsv
                     )).copy(
                         name = resolvedName,
                         isGroup = room.isGroup,
                         avatarColor = if (existingConv == null || existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
+                        avatarUri = room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri,
                         participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
                         lastMessageText = room.lastMessageBody,
                         lastMessageTimestamp = room.lastMessageCreatedAtMillis,
                         unreadCount = room.unreadCount
                     )
                 )
+
+                // Persist fetched messages for this room immediately so incoming messages are ready before opening
+                val roomMessages = payload.messagesByRoom[room.roomId].orEmpty()
+                if (roomMessages.isNotEmpty()) {
+                    val memberLastReadAt = payload.peerLastReadByRoom[room.roomId]
+                    val latestPeerMsgAt = if (!room.isGroup) {
+                        roomMessages
+                            .filter { it.senderId.isNotBlank() && !it.senderId.equals(currentUserId, ignoreCase = true) }
+                            .maxOfOrNull { it.createdAtMillis }
+                    } else null
+                    val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
+
+                    val msgById = roomMessages.associateBy { it.id }
+                    val entities = roomMessages.map { dto ->
+                        val isMine = dto.senderId.equals(currentUserId, ignoreCase = true)
+                        val existingMsg = dao.getMessageById(dto.id)
+                        val senderProfile = dao.getProfileById(dto.senderId)
+                        val replyTarget = dto.replyTo?.let { msgById[it] }
+                        val replyLocal = if (replyTarget == null) dto.replyTo?.let { dao.getMessageById(it) } else null
+                        val inferredRead = isMine && effectivePeerReadAt != null && dto.createdAtMillis <= effectivePeerReadAt
+                        val mergedStatus = mergeDeliveryStatus(
+                            existingMsg?.deliveryStatus,
+                            if (inferredRead) "READ" else dto.deliveryStatus
+                        )
+                        MessageEntity(
+                            id = dto.id,
+                            conversationId = dto.roomId,
+                            senderId = dto.senderId,
+                            senderName = if (isMine) "You" else (senderProfile?.displayName?.ifBlank { senderProfile.username } ?: resolvedName),
+                            senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
+                            content = dto.body,
+                            messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
+                            mediaUri = if (dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank()) dto.audioPath else existingMsg?.mediaUri,
+                            voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
+                            waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
+                            replyToMessageId = dto.replyTo,
+                            replyToSenderName = replyLocal?.senderName ?: replyTarget?.let {
+                                if (it.senderId.equals(currentUserId, ignoreCase = true)) "You" else resolvedName
+                            },
+                            replyToPreview = replyTarget?.body ?: replyLocal?.content,
+                            deliveryStatus = mergedStatus,
+                            createdAtMillis = dto.createdAtMillis
+                        )
+                    }
+                    dao.upsertMessages(entities)
+                    if (effectivePeerReadAt != null) {
+                        dao.markOutgoingMessagesAsReadUpTo(room.roomId, currentUserId, effectivePeerReadAt)
+                    }
+                }
             }
         }
-        res.map { it.size }
+        res.map { it.rooms.size }
     }
 
     suspend fun clearCachedChatsForSignOut() = withContext(Dispatchers.IO) {
@@ -2032,26 +2246,48 @@ class VibeChatRepository(
     ): Result<List<com.example.data.remote.ChatMessageRowDto>> = withContext(Dispatchers.IO) {
         val res = com.example.data.remote.SupabaseChatService.fetchRoomMessages(roomId)
         res.onSuccess { rows ->
+            val conv = dao.getConversationById(roomId)
+            val isGroup = conv?.isGroup == true
+            val memberLastReadAt = com.example.data.remote.SupabaseChatService.fetchPeerLastReadAt(roomId, currentUserId)
+            val latestPeerMsgAt = if (!isGroup) {
+                rows.filter { it.senderId.isNotBlank() && !it.senderId.equals(currentUserId, ignoreCase = true) }
+                    .maxOfOrNull { it.createdAtMillis }
+            } else null
+            val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
+
             val entities = rows.map { dto ->
+                val isMine = dto.senderId.equals(currentUserId, ignoreCase = true)
+                val existingMsg = dao.getMessageById(dto.id)
                 val senderProfile = dao.getProfileById(dto.senderId)
                 val replyTarget = dto.replyTo?.let { dao.getMessageById(it) }
+                val inferredRead = isMine && effectivePeerReadAt != null && dto.createdAtMillis <= effectivePeerReadAt
+                val mergedStatus = mergeDeliveryStatus(
+                    existingMsg?.deliveryStatus,
+                    if (inferredRead) "READ" else dto.deliveryStatus
+                )
                 MessageEntity(
                     id = dto.id,
                     conversationId = dto.roomId,
                     senderId = dto.senderId,
-                    senderName = if (dto.senderId.equals(currentUserId, ignoreCase = true)) "You" else (senderProfile?.displayName ?: "User"),
+                    senderName = if (isMine) "You" else (senderProfile?.displayName ?: "User"),
                     senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
                     content = dto.body,
-                    messageType = if (dto.isDeleted) "DELETED" else "TEXT",
+                    messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
+                    mediaUri = if (dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank()) dto.audioPath else existingMsg?.mediaUri,
+                    voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
+                    waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
                     replyToMessageId = dto.replyTo,
                     replyToSenderName = replyTarget?.senderName,
                     replyToPreview = replyTarget?.content,
-                    deliveryStatus = dto.deliveryStatus,
+                    deliveryStatus = mergedStatus,
                     createdAtMillis = dto.createdAtMillis
                 )
             }
             if (entities.isNotEmpty()) {
                 dao.upsertMessages(entities)
+            }
+            if (effectivePeerReadAt != null) {
+                dao.markOutgoingMessagesAsReadUpTo(roomId, currentUserId, effectivePeerReadAt)
             }
             refreshConversationPreview(roomId)
         }
@@ -2140,6 +2376,8 @@ class VibeChatRepository(
                 )
             )
         }
+        val existingMsg = dao.getMessageById(dto.id)
+        val mergedStatus = mergeDeliveryStatus(existingMsg?.deliveryStatus, dto.deliveryStatus)
         val replyTarget = dto.replyTo?.let { dao.getMessageById(it) }
         val senderProfile = dao.getProfileById(dto.senderId)
         dao.upsertMessage(
@@ -2150,14 +2388,22 @@ class VibeChatRepository(
                 senderName = if (isMine) currentUserName else (senderProfile?.displayName ?: "User"),
                 senderAvatarColor = if (isMine) currentUserColor else (senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6"),
                 content = dto.body,
-                messageType = if (dto.isDeleted) "DELETED" else "TEXT",
+                messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
+                mediaUri = if (dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank()) dto.audioPath else existingMsg?.mediaUri,
+                voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
+                waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
                 replyToMessageId = dto.replyTo,
                 replyToSenderName = replyTarget?.senderName,
                 replyToPreview = replyTarget?.content,
-                deliveryStatus = dto.deliveryStatus,
+                deliveryStatus = mergedStatus,
                 createdAtMillis = dto.createdAtMillis
             )
         )
+        // In a 1-on-1 DM, if the other person sent a message/reply, they already saw earlier outgoing messages
+        val convForRead = existingConv ?: dao.getConversationById(dto.roomId)
+        if (!isMine && convForRead != null && !convForRead.isGroup && currentUserId.isNotBlank()) {
+            dao.markOutgoingMessagesAsReadUpTo(dto.roomId, currentUserId, dto.createdAtMillis)
+        }
         refreshConversationPreview(dto.roomId)
     }
 
@@ -2208,9 +2454,14 @@ class VibeChatRepository(
             val latest = msgs.maxByOrNull { it.createdAtMillis } ?: return@withContext
             dao.upsertConversation(
                 conv.copy(
-                    lastMessageText = if (latest.messageType == "DELETED") "This message was deleted" else latest.content,
+                    lastMessageText = when {
+                        latest.messageType == "DELETED" -> "This message was deleted"
+                        latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
+                        else -> latest.content
+                    },
                     lastMessageTimestamp = latest.createdAtMillis,
-                    lastMessageSenderName = latest.senderName
+                    lastMessageSenderName = latest.senderName,
+                    lastMessageType = latest.messageType
                 )
             )
         }

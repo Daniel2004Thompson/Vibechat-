@@ -1,0 +1,290 @@
+package com.example.data.remote
+
+import com.example.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class CallRowDto(
+    val id: String,
+    val callerId: String,
+    val receiverId: String,
+    val type: String, // "voice" or "video"
+    val status: String, // e.g. "ringing", "accepted", "declined", "ended", "missed"
+    val roomId: String? = null,
+    val createdAt: String? = null
+) {
+    val isVideo: Boolean
+        get() = type.equals("video", ignoreCase = true)
+}
+
+data class LiveKitCredentials(
+    val url: String,
+    val token: String
+)
+
+/**
+ * Direct client for the user's existing Supabase "calls" table and deployed
+ * "livekit-token" Edge Function. Always uses the Supabase publishable key
+ * (BuildConfig.SUPABASE_ANON_KEY) and the signed-in user's JWT — never a secret key.
+ */
+object SupabaseCallService {
+
+    const val LIVEKIT_TOKEN_FUNCTION_URL =
+        "https://dktdmacqwloszwkvprcy.supabase.co/functions/v1/livekit-token"
+
+    const val STATUS_ACCEPTED = "accepted"
+    const val STATUS_DECLINED = "declined"
+    const val STATUS_ENDED = "ended"
+    const val STATUS_MISSED = "missed"
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun projectBaseUrl(): String =
+        SupabaseClientManager.getProjectBaseUrl()
+            .ifBlank { BuildConfig.SUPABASE_URL }
+            .trimEnd('/')
+
+    private fun publishableKey(): String = BuildConfig.SUPABASE_ANON_KEY.trim()
+
+    private fun liveKitTokenUrl(): String {
+        val base = projectBaseUrl()
+        return if (base.startsWith("https://") || base.startsWith("http://")) {
+            "$base/functions/v1/livekit-token"
+        } else {
+            LIVEKIT_TOKEN_FUNCTION_URL
+        }
+    }
+
+    private fun attachAuthHeaders(builder: Request.Builder): Request.Builder {
+        val pubKey = publishableKey()
+        if (pubKey.isNotBlank()) {
+            builder.header("apikey", pubKey)
+        }
+        val jwt = SupabaseClientManager.currentAccessToken?.takeIf { it.isNotBlank() }
+        if (jwt != null) {
+            builder.header("Authorization", "Bearer $jwt")
+        }
+        return builder
+    }
+
+    private fun parseError(code: Int, body: String, fallback: String): String {
+        if (code == 401 && SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return "Please sign in to place or answer calls."
+        }
+        return SupabaseClientManager.parseSupabaseErrorMessage(body, "$fallback (HTTP $code)")
+    }
+
+    fun parseCallRow(obj: JSONObject): CallRowDto? {
+        val id = obj.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val callerId = obj.optString("caller_id")
+            .ifBlank { obj.optString("from_user_id") }
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?: return null
+        val receiverId = obj.optString("receiver_id")
+            .ifBlank { obj.optString("callee_id") }
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?: return null
+        val type = obj.optString("type").ifBlank { "voice" }.lowercase()
+        val status = obj.optString("status").ifBlank { "ringing" }.lowercase()
+        val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" }
+        val createdAt = obj.optString("created_at").takeIf { it.isNotBlank() && it != "null" }
+        return CallRowDto(
+            id = id,
+            callerId = callerId,
+            receiverId = receiverId,
+            type = type,
+            status = status,
+            roomId = roomId,
+            createdAt = createdAt
+        )
+    }
+
+    fun parseCallRowResponse(rawBody: String): CallRowDto? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isBlank() || trimmed == "null") return null
+        return try {
+            if (trimmed.startsWith("[")) {
+                val arr = JSONArray(trimmed)
+                if (arr.length() == 0) null else arr.optJSONObject(0)?.let(::parseCallRow)
+            } else if (trimmed.startsWith("{")) {
+                parseCallRow(JSONObject(trimmed))
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun parseLiveKitCredentials(rawBody: String): LiveKitCredentials? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isBlank() || !trimmed.startsWith("{")) return null
+        return try {
+            val obj = JSONObject(trimmed)
+            val url = obj.optString("url")
+                .ifBlank { obj.optString("livekitUrl") }
+                .ifBlank { obj.optString("livekit_url") }
+                .ifBlank { obj.optString("serverUrl") }
+                .ifBlank { obj.optString("server_url") }
+                .ifBlank { obj.optString("wsUrl") }
+                .takeIf { it.isNotBlank() && it != "null" }
+                ?: return null
+            val token = obj.optString("token")
+                .ifBlank { obj.optString("accessToken") }
+                .ifBlank { obj.optString("access_token") }
+                .takeIf { it.isNotBlank() && it != "null" }
+                ?: return null
+            LiveKitCredentials(url = url, token = token)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Inserts a new call row into public.calls with ONLY receiver_id and type ("voice" or "video").
+     */
+    suspend fun createCall(
+        receiverId: String,
+        isVideo: Boolean
+    ): Result<CallRowDto> = withContext(Dispatchers.IO) {
+        val cleanReceiver = receiverId.trim()
+        if (cleanReceiver.isBlank()) {
+            return@withContext Result.failure(Exception("Cannot place call: receiver ID is missing."))
+        }
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to place calls."))
+        }
+        try {
+            val payload = JSONObject()
+                .put("receiver_id", cleanReceiver)
+                .put("type", if (isVideo) "video" else "voice")
+                .toString()
+
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url("${projectBaseUrl()}/rest/v1/calls")
+                    .header("Content-Type", "application/json")
+                    .header("Prefer", "return=representation")
+                    .post(payload.toRequestBody(jsonMediaType))
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not start call"))
+                    )
+                }
+                val row = parseCallRowResponse(body)
+                    ?: return@withContext Result.failure(
+                        Exception("Call was created, but no call record was returned.")
+                    )
+                Result.success(row)
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to start call."))
+        }
+    }
+
+    /**
+     * Updates a call row's status ("accepted", "declined", "ended", or "missed").
+     */
+    suspend fun updateCallStatus(
+        callId: String,
+        status: String
+    ): Result<CallRowDto?> = withContext(Dispatchers.IO) {
+        val cleanId = callId.trim()
+        val cleanStatus = status.trim().lowercase()
+        if (cleanId.isBlank() || cleanStatus.isBlank()) {
+            return@withContext Result.failure(Exception("Call ID and status are required."))
+        }
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to update call status."))
+        }
+        try {
+            val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+            val payload = JSONObject()
+                .put("status", cleanStatus)
+                .toString()
+
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url("${projectBaseUrl()}/rest/v1/calls?id=eq.$encodedId")
+                    .header("Content-Type", "application/json")
+                    .header("Prefer", "return=representation")
+                    .patch(payload.toRequestBody(jsonMediaType))
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not update call status"))
+                    )
+                }
+                Result.success(parseCallRowResponse(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to update call status."))
+        }
+    }
+
+    /**
+     * Invokes the deployed Supabase Edge Function "livekit-token" with {"callId": "..."}
+     * and returns the LiveKit server URL and participant token.
+     */
+    suspend fun fetchLiveKitToken(callId: String): Result<LiveKitCredentials> =
+        withContext(Dispatchers.IO) {
+            val cleanId = callId.trim()
+            if (cleanId.isBlank()) {
+                return@withContext Result.failure(Exception("Missing call ID for LiveKit token."))
+            }
+            if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                return@withContext Result.failure(Exception("Please sign in to join this call."))
+            }
+            try {
+                val payload = JSONObject()
+                    .put("callId", cleanId)
+                    .toString()
+
+                val request = attachAuthHeaders(
+                    Request.Builder()
+                        .url(liveKitTokenUrl())
+                        .header("Content-Type", "application/json")
+                        .post(payload.toRequestBody(jsonMediaType))
+                ).build()
+
+                httpClient.newCall(request).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.code !in 200..299) {
+                        return@withContext Result.failure(
+                            Exception(parseError(resp.code, body, "Could not get call token"))
+                        )
+                    }
+                    val creds = parseLiveKitCredentials(body)
+                        ?: return@withContext Result.failure(
+                            Exception("LiveKit token response did not include url and token.")
+                        )
+                    Result.success(creds)
+                }
+            } catch (e: Exception) {
+                Result.failure(Exception(e.localizedMessage ?: "Failed to connect to call server."))
+            }
+        }
+}

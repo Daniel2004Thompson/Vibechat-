@@ -95,6 +95,10 @@ class UserPreferencesRepository(private val context: Context) {
         avatarUri: String? = null
     ) {
         context.dataStore.edit { prefs ->
+            val prevUserId = prefs[Keys.USER_ID].orEmpty()
+            val prevEmail = prefs[Keys.EMAIL].orEmpty()
+            val isSameUser = (prevUserId.isNotBlank() && prevUserId.equals(userId, ignoreCase = true)) ||
+                (prevEmail.isNotBlank() && prevEmail.equals(email, ignoreCase = true))
             prefs[Keys.IS_LOGGED_IN] = true
             prefs[Keys.USER_ID] = userId
             prefs[Keys.EMAIL] = email
@@ -104,6 +108,8 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.AVATAR_COLOR] = avatarColor
             if (!avatarUri.isNullOrBlank()) {
                 prefs[Keys.AVATAR_URI] = avatarUri
+            } else if (!isSameUser) {
+                prefs.remove(Keys.AVATAR_URI)
             }
             if (accessToken != null) {
                 prefs[Keys.ACCESS_TOKEN] = accessToken
@@ -198,7 +204,16 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun clearSession() {
         context.dataStore.edit { prefs ->
             prefs[Keys.IS_LOGGED_IN] = false
+            prefs.remove(Keys.USER_ID)
+            prefs.remove(Keys.EMAIL)
+            prefs.remove(Keys.DISPLAY_NAME)
+            prefs.remove(Keys.USERNAME)
+            prefs.remove(Keys.BIO)
+            prefs.remove(Keys.STATUS_TEXT)
+            prefs.remove(Keys.AVATAR_URI)
+            prefs.remove(Keys.AVATAR_COLOR)
             prefs.remove(Keys.ACCESS_TOKEN)
+            prefs.remove(Keys.REFRESH_TOKEN)
         }
     }
 }

@@ -36,6 +36,44 @@ sealed interface RealtimeMessageEvent {
     data class Delete(val messageId: String, val roomId: String?) : RealtimeMessageEvent
 }
 
+sealed interface RealtimeCallEvent {
+    data class Insert(val call: CallRowDto) : RealtimeCallEvent
+    data class Update(val call: CallRowDto) : RealtimeCallEvent
+    data class Delete(val callId: String) : RealtimeCallEvent
+}
+
+sealed interface RealtimeStatusEvent {
+    data class Insert(val status: StatusRowDto) : RealtimeStatusEvent
+    data class Update(val status: StatusRowDto) : RealtimeStatusEvent
+    data class Delete(val statusId: String) : RealtimeStatusEvent
+}
+
+sealed interface RealtimeStatusReactionEvent {
+    data class Upsert(val reaction: StatusReactionDto) : RealtimeStatusReactionEvent
+    data class Delete(val statusId: String, val userId: String?) : RealtimeStatusReactionEvent
+}
+
+data class ReadReceiptSignal(
+    val roomId: String,
+    val readerId: String,
+    val readUpToMillis: Long
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("room_id", roomId)
+        put("reader_id", readerId)
+        put("read_up_to_millis", readUpToMillis)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): ReadReceiptSignal? {
+            val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" } ?: return null
+            val readerId = obj.optString("reader_id").takeIf { it.isNotBlank() && it != "null" } ?: return null
+            val readUpTo = obj.optLong("read_up_to_millis", 0L).takeIf { it > 0L } ?: return null
+            return ReadReceiptSignal(roomId = roomId, readerId = readerId, readUpToMillis = readUpTo)
+        }
+    }
+}
+
 /**
  * Lightweight Supabase Realtime (Phoenix Channels v1) WebSocket client built on OkHttp.
  * Subscribes to:
@@ -52,6 +90,8 @@ class SupabaseRealtimeClient {
         .build()
 
     private val topic = "realtime:public:chat_messages"
+    private val callsTopic = "realtime:public:calls"
+    private val statusesTopic = "realtime:public:statuses"
 
     private var webSocket: WebSocket? = null
     private var heartbeatJob: Job? = null
@@ -80,6 +120,18 @@ class SupabaseRealtimeClient {
 
     private val _incomingCallSignals = MutableSharedFlow<CallSignal>(extraBufferCapacity = 64)
     val incomingCallSignals: SharedFlow<CallSignal> = _incomingCallSignals.asSharedFlow()
+
+    private val _incomingReadReceipts = MutableSharedFlow<ReadReceiptSignal>(extraBufferCapacity = 64)
+    val incomingReadReceipts: SharedFlow<ReadReceiptSignal> = _incomingReadReceipts.asSharedFlow()
+
+    private val _incomingCallEvents = MutableSharedFlow<RealtimeCallEvent>(extraBufferCapacity = 64)
+    val incomingCallEvents: SharedFlow<RealtimeCallEvent> = _incomingCallEvents.asSharedFlow()
+
+    private val _incomingStatusEvents = MutableSharedFlow<RealtimeStatusEvent>(extraBufferCapacity = 64)
+    val incomingStatusEvents: SharedFlow<RealtimeStatusEvent> = _incomingStatusEvents.asSharedFlow()
+
+    private val _incomingStatusReactionEvents = MutableSharedFlow<RealtimeStatusReactionEvent>(extraBufferCapacity = 64)
+    val incomingStatusReactionEvents: SharedFlow<RealtimeStatusReactionEvent> = _incomingStatusReactionEvents.asSharedFlow()
 
     private fun buildWebSocketUrl(): String {
         val projectUrl = SupabaseClientManager.getProjectBaseUrl()
@@ -171,6 +223,28 @@ class SupabaseRealtimeClient {
         return ws.send(frame.toString())
     }
 
+    fun sendReadReceipt(roomId: String, readerId: String, readUpToMillis: Long): Boolean {
+        if (roomId.isBlank() || readerId.isBlank()) return false
+        val ws = webSocket ?: return false
+        if (_connectionState.value != RealtimeConnectionState.CONNECTED) return false
+        val signal = ReadReceiptSignal(
+            roomId = roomId,
+            readerId = readerId,
+            readUpToMillis = readUpToMillis
+        )
+        val frame = JSONObject().apply {
+            put("topic", topic)
+            put("event", "broadcast")
+            put("payload", JSONObject().apply {
+                put("type", "broadcast")
+                put("event", "read_receipt")
+                put("payload", signal.toJson())
+            })
+            put("ref", nextRef())
+        }
+        return ws.send(frame.toString())
+    }
+
     private fun openSocket() {
         _connectionState.value = RealtimeConnectionState.CONNECTING
         val request = Request.Builder()
@@ -182,6 +256,8 @@ class SupabaseRealtimeClient {
                 reconnectAttempt = 0
                 _connectionState.value = RealtimeConnectionState.CONNECTED
                 joinChatChannel(webSocket)
+                joinCallsChannel(webSocket)
+                joinStatusesChannel(webSocket)
                 startHeartbeat(webSocket)
             }
 
@@ -234,16 +310,81 @@ class SupabaseRealtimeClient {
         ws.send(joinFrame.toString())
     }
 
+    private fun joinCallsChannel(ws: WebSocket) {
+        val postgresChanges = JSONArray()
+            .put(JSONObject().apply {
+                put("event", "*")
+                put("schema", "public")
+                put("table", "calls")
+            })
+
+        val config = JSONObject().apply {
+            put("postgres_changes", postgresChanges)
+        }
+
+        val payload = JSONObject().apply {
+            put("config", config)
+            val jwt = SupabaseClientManager.currentAccessToken
+            if (!jwt.isNullOrBlank()) {
+                put("access_token", jwt)
+            }
+        }
+
+        val joinFrame = JSONObject().apply {
+            put("topic", callsTopic)
+            put("event", "phx_join")
+            put("payload", payload)
+            put("ref", nextRef())
+        }
+        ws.send(joinFrame.toString())
+    }
+
+    private fun joinStatusesChannel(ws: WebSocket) {
+        val postgresChanges = JSONArray()
+            .put(JSONObject().apply {
+                put("event", "*")
+                put("schema", "public")
+                put("table", "statuses")
+            })
+            .put(JSONObject().apply {
+                put("event", "*")
+                put("schema", "public")
+                put("table", "status_reactions")
+            })
+
+        val config = JSONObject().apply {
+            put("postgres_changes", postgresChanges)
+        }
+
+        val payload = JSONObject().apply {
+            put("config", config)
+            val jwt = SupabaseClientManager.currentAccessToken
+            if (!jwt.isNullOrBlank()) {
+                put("access_token", jwt)
+            }
+        }
+
+        val joinFrame = JSONObject().apply {
+            put("topic", statusesTopic)
+            put("event", "phx_join")
+            put("payload", payload)
+            put("ref", nextRef())
+        }
+        ws.send(joinFrame.toString())
+    }
+
     private fun sendAccessTokenUpdate(tokenOverride: String? = null) {
         val ws = webSocket ?: return
         val jwt = tokenOverride ?: SupabaseClientManager.currentAccessToken ?: return
-        val frame = JSONObject().apply {
-            put("topic", topic)
-            put("event", "access_token")
-            put("payload", JSONObject().put("access_token", jwt))
-            put("ref", nextRef())
+        listOf(topic, callsTopic, statusesTopic).forEach { targetTopic ->
+            val frame = JSONObject().apply {
+                put("topic", targetTopic)
+                put("event", "access_token")
+                put("payload", JSONObject().put("access_token", jwt))
+                put("ref", nextRef())
+            }
+            ws.send(frame.toString())
         }
-        ws.send(frame.toString())
     }
 
     private fun startHeartbeat(ws: WebSocket) {
@@ -303,16 +444,93 @@ class SupabaseRealtimeClient {
 
     private fun handleBroadcast(payload: JSONObject) {
         val broadcastEvent = payload.optString("event")
-        if (broadcastEvent != "call_signal") return
         val inner = payload.optJSONObject("payload") ?: return
-        CallSignal.fromJson(inner)?.let { signal ->
-            _incomingCallSignals.tryEmit(signal)
+        when (broadcastEvent) {
+            "call_signal" -> {
+                CallSignal.fromJson(inner)?.let { signal ->
+                    _incomingCallSignals.tryEmit(signal)
+                }
+            }
+            "read_receipt" -> {
+                ReadReceiptSignal.fromJson(inner)?.let { receipt ->
+                    _incomingReadReceipts.tryEmit(receipt)
+                }
+            }
         }
     }
 
     private fun handlePostgresChange(payload: JSONObject) {
         val data = payload.optJSONObject("data") ?: return
+        val table = data.optString("table").lowercase()
         val changeType = data.optString("type").uppercase()
+        if (table == "calls") {
+            when (changeType) {
+                "INSERT" -> {
+                    val record = data.optJSONObject("record") ?: return
+                    SupabaseCallService.parseCallRow(record)?.let { dto ->
+                        _incomingCallEvents.tryEmit(RealtimeCallEvent.Insert(dto))
+                    }
+                }
+                "UPDATE" -> {
+                    val record = data.optJSONObject("record") ?: return
+                    SupabaseCallService.parseCallRow(record)?.let { dto ->
+                        _incomingCallEvents.tryEmit(RealtimeCallEvent.Update(dto))
+                    }
+                }
+                "DELETE" -> {
+                    val oldRecord = data.optJSONObject("old_record") ?: return
+                    val id = oldRecord.optString("id")
+                    if (id.isNotBlank()) {
+                        _incomingCallEvents.tryEmit(RealtimeCallEvent.Delete(id))
+                    }
+                }
+            }
+            return
+        }
+        if (table == "statuses") {
+            when (changeType) {
+                "INSERT" -> {
+                    val record = data.optJSONObject("record") ?: return
+                    SupabaseStatusService.parseStatusRow(record)?.let { dto ->
+                        _incomingStatusEvents.tryEmit(RealtimeStatusEvent.Insert(dto))
+                    }
+                }
+                "UPDATE" -> {
+                    val record = data.optJSONObject("record") ?: return
+                    SupabaseStatusService.parseStatusRow(record)?.let { dto ->
+                        _incomingStatusEvents.tryEmit(RealtimeStatusEvent.Update(dto))
+                    }
+                }
+                "DELETE" -> {
+                    val oldRecord = data.optJSONObject("old_record") ?: return
+                    val id = oldRecord.optString("id")
+                    if (id.isNotBlank()) {
+                        _incomingStatusEvents.tryEmit(RealtimeStatusEvent.Delete(id))
+                    }
+                }
+            }
+            return
+        }
+        if (table == "status_reactions") {
+            when (changeType) {
+                "INSERT", "UPDATE" -> {
+                    val record = data.optJSONObject("record") ?: return
+                    SupabaseStatusService.parseStatusReactionRow(record)?.let { dto ->
+                        _incomingStatusReactionEvents.tryEmit(RealtimeStatusReactionEvent.Upsert(dto))
+                    }
+                }
+                "DELETE" -> {
+                    val oldRecord = data.optJSONObject("old_record") ?: return
+                    val statusId = oldRecord.optString("status_id")
+                    val userId = oldRecord.optString("user_id").takeIf { it.isNotBlank() && it != "null" }
+                    if (statusId.isNotBlank()) {
+                        _incomingStatusReactionEvents.tryEmit(RealtimeStatusReactionEvent.Delete(statusId, userId))
+                    }
+                }
+            }
+            return
+        }
+
         when (changeType) {
             "INSERT" -> {
                 val record = data.optJSONObject("record") ?: return

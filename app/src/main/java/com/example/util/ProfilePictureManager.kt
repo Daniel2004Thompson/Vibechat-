@@ -108,6 +108,62 @@ object ProfilePictureManager {
         }
     }
 
+    const val MAX_AVATAR_BYTES = 5 * 1024 * 1024 // 5 MB
+
+    /**
+     * Decodes a picked image URI, respects EXIF rotation, and compresses it to a JPEG
+     * guaranteed to be strictly under [maxBytes] (default 5 MB) for Supabase Storage upload.
+     */
+    suspend fun convertToJpegUnder5Mb(
+        context: Context,
+        sourceUri: Uri,
+        maxBytes: Int = MAX_AVATAR_BYTES
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        try {
+            val originalBitmap = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            } ?: return@withContext Result.failure(Exception("Could not decode the selected image."))
+
+            val rotatedBitmap = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val orientation = context.contentResolver.openInputStream(sourceUri)?.use { exifStream ->
+                        ExifInterface(exifStream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                    rotateBitmapIfNeeded(originalBitmap, orientation)
+                } else {
+                    originalBitmap
+                }
+            } catch (_: Exception) {
+                originalBitmap
+            }
+
+            var currentBitmap = scaleBitmapToMax(rotatedBitmap, 1280)
+            var bytes = ByteArray(0)
+            for (scaleStep in 0..3) {
+                for (quality in listOf(90, 82, 74, 65, 55, 45, 35)) {
+                    val baos = ByteArrayOutputStream()
+                    currentBitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                    bytes = baos.toByteArray()
+                    if (bytes.size <= maxBytes) {
+                        return@withContext Result.success(bytes)
+                    }
+                }
+                val nextDim = ((max(currentBitmap.width, currentBitmap.height)) * 0.72f).toInt().coerceAtLeast(256)
+                currentBitmap = scaleBitmapToMax(currentBitmap, nextDim)
+            }
+            if (bytes.isNotEmpty() && bytes.size <= maxBytes) {
+                Result.success(bytes)
+            } else {
+                Result.failure(Exception("Selected photo is too large to compress under 5 MB."))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to convert image to JPEG."))
+        }
+    }
+
     private fun scaleBitmapToMax(source: Bitmap, maxDim: Int): Bitmap {
         val width = source.width
         val height = source.height

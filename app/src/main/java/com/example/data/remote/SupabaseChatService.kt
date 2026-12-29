@@ -32,6 +32,7 @@ data class ChatRoomSummaryDto(
     val name: String,
     val otherUserId: String?,
     val otherUsername: String?,
+    val otherAvatarUrl: String? = null,
     val isGroup: Boolean,
     val lastMessageId: String,
     val lastMessageBody: String,
@@ -40,6 +41,12 @@ data class ChatRoomSummaryDto(
     val lastMessageStatus: String,
     val visibleMessageCount: Int,
     val unreadCount: Int
+)
+
+data class VisibleRoomsSyncResult(
+    val rooms: List<ChatRoomSummaryDto>,
+    val messagesByRoom: Map<String, List<ChatMessageRowDto>>,
+    val peerLastReadByRoom: Map<String, Long> = emptyMap()
 )
 
 data class ChatMessageRowDto(
@@ -52,7 +59,11 @@ data class ChatMessageRowDto(
     val editedAtMillis: Long?,
     val isEdited: Boolean,
     val isDeleted: Boolean,
-    val deliveryStatus: String // SENT, DELIVERED, READ
+    val deliveryStatus: String, // SENT, DELIVERED, READ
+    val messageType: String = "TEXT",
+    val audioPath: String? = null,
+    val voiceDurationSec: Int = 0,
+    val waveformCsv: String = ""
 )
 
 /**
@@ -344,6 +355,52 @@ object SupabaseChatService {
         }
     }
 
+    suspend fun sendVoiceMessage(
+        roomId: String,
+        audioPath: String,
+        durationSec: Int,
+        waveformCsv: String = "",
+        replyTo: String? = null
+    ): Result<ChatMessageRowDto?> = withContext(Dispatchers.IO) {
+        val cleanPath = audioPath.trim()
+        if (cleanPath.isBlank()) {
+            return@withContext Result.failure(Exception("Voice note file path cannot be empty"))
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("room_id", roomId)
+                put("body", "Voice message")
+                put("message_type", "VOICE")
+                put("audio_path", cleanPath)
+                put("voice_duration_sec", durationSec.coerceAtLeast(1))
+                if (waveformCsv.isNotBlank()) {
+                    put("waveform_csv", waveformCsv)
+                }
+                if (replyTo.isNullOrBlank()) {
+                    put("reply_to", JSONObject.NULL)
+                } else {
+                    put("reply_to", replyTo)
+                }
+            }.toString()
+
+            val (code, body) = execute(
+                buildRequest(
+                    pathAndQuery = "/rest/v1/chat_messages",
+                    method = "POST",
+                    jsonBody = payload,
+                    preferHeader = "return=representation"
+                )
+            )
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to send voice note")))
+            }
+            val parsed = parseMessagesArray(body, emptySet()).firstOrNull()
+            Result.success(parsed)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     // --- 4. Delete for me, Delete for everyone, Edit, Clear chat ---
 
     /**
@@ -552,6 +609,16 @@ object SupabaseChatService {
         currentUserId: String,
         selfLabels: Set<String> = emptySet()
     ): Result<List<ChatRoomSummaryDto>> =
+        fetchVisibleRoomsWithMessages(currentUserId, selfLabels).map { it.rooms }
+
+    /**
+     * Fetches the user's rooms AND their visible messages in a single pass from Supabase,
+     * filters out hidden messages from chat_hidden, and excludes rooms with zero visible messages.
+     */
+    suspend fun fetchVisibleRoomsWithMessages(
+        currentUserId: String,
+        selfLabels: Set<String> = emptySet()
+    ): Result<VisibleRoomsSyncResult> =
         withContext(Dispatchers.IO) {
             if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
                 return@withContext Result.failure(Exception("Not signed in"))
@@ -567,7 +634,7 @@ object SupabaseChatService {
                 }
                 val visibleMessages = parseMessagesArray(msgBody, hiddenIds)
                 if (visibleMessages.isEmpty()) {
-                    return@withContext Result.success(emptyList())
+                    return@withContext Result.success(VisibleRoomsSyncResult(emptyList(), emptyMap()))
                 }
 
                 // Group visible messages by room — rooms without visible messages are automatically excluded!
@@ -575,7 +642,15 @@ object SupabaseChatService {
 
                 // Optional metadata lookups for rooms & peer members (never listing strangers!)
                 val roomMeta = fetchRoomNames(groupedByRoom.keys)
-                val peerInfoByRoom = fetchPeerInfoForRooms(groupedByRoom.keys, currentUserId, groupedByRoom)
+                val peerMeta = fetchPeerMetadataForRooms(groupedByRoom.keys, currentUserId, groupedByRoom)
+                val peerInfoByRoom = peerMeta.profilesByRoom
+                val peerLastReadByRoom = peerMeta.lastReadAtByRoom
+
+                val selfIds = collectSelfUserIds(currentUserId)
+                val normalizedSelfLabels = selfLabels
+                    .map { it.trim().removePrefix("@").lowercase() }
+                    .filter { it.isNotBlank() }
+                    .toSet()
 
                 val summaries = groupedByRoom.mapNotNull { (roomId, msgs) ->
                     val nonEmpty = msgs.filter { !it.isDeleted || it.body.isNotBlank() }
@@ -585,10 +660,6 @@ object SupabaseChatService {
                     val peer = peerInfoByRoom[roomId]
                     val meta = roomMeta[roomId]
                     val isGroup = meta?.second ?: false
-                    val normalizedSelfLabels = selfLabels
-                        .map { it.trim().removePrefix("@").lowercase() }
-                        .filter { it.isNotBlank() }
-                        .toSet()
                     val peerLabel = peer?.displayName
                         ?.takeIf { it.isNotBlank() && !it.equals("Chat", ignoreCase = true) }
                         ?: peer?.username?.takeIf { it.isNotBlank() }
@@ -603,19 +674,27 @@ object SupabaseChatService {
                         // For 1-on-1 DMs, ALWAYS prefer the other participant's name and never show self
                         peerLabel ?: safeRoomMetaName ?: "Chat"
                     }
-                    val selfIds = collectSelfUserIds(currentUserId)
                     val unread = nonEmpty.count {
                         !selfIds.contains(it.senderId.lowercase()) && it.deliveryStatus != "READ" && !it.isDeleted
                     }
+                    val fallbackPeerId = peer?.id
+                        ?: nonEmpty.firstOrNull {
+                            it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase())
+                        }?.senderId
 
                     ChatRoomSummaryDto(
                         roomId = roomId,
                         name = displayName,
-                        otherUserId = peer?.id,
+                        otherUserId = fallbackPeerId,
                         otherUsername = peer?.username,
+                        otherAvatarUrl = peer?.avatarUrl,
                         isGroup = isGroup,
                         lastMessageId = latest.id,
-                        lastMessageBody = if (latest.isDeleted) "This message was deleted" else latest.body,
+                        lastMessageBody = when {
+                            latest.isDeleted -> "This message was deleted"
+                            latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
+                            else -> latest.body
+                        },
                         lastMessageSenderId = latest.senderId,
                         lastMessageCreatedAtMillis = latest.createdAtMillis,
                         lastMessageStatus = latest.deliveryStatus,
@@ -624,7 +703,7 @@ object SupabaseChatService {
                     )
                 }.sortedByDescending { it.lastMessageCreatedAtMillis }
 
-                Result.success(summaries)
+                Result.success(VisibleRoomsSyncResult(summaries, groupedByRoom, peerLastReadByRoom))
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -663,15 +742,60 @@ object SupabaseChatService {
         }
     }
 
-    private fun fetchPeerInfoForRooms(
+    private data class PeerRoomsMetadata(
+        val profilesByRoom: Map<String, ChatProfileDto>,
+        val lastReadAtByRoom: Map<String, Long>
+    )
+
+    suspend fun fetchPeerLastReadAt(roomId: String, currentUserId: String): Long? =
+        withContext(Dispatchers.IO) {
+            if (roomId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return@withContext null
+            try {
+                val selfIds = collectSelfUserIds(currentUserId)
+                val encodedRoom = encodeQueryValue(roomId)
+                val (code, body) = execute(buildRequest("/rest/v1/chat_members?room_id=eq.$encodedRoom&select=*"))
+                if (code !in 200..299) return@withContext null
+                val arr = JSONArray(body.ifBlank { "[]" })
+                var maxRead: Long? = null
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val memberId = obj.optString("user_id").ifBlank { obj.optString("member_id") }
+                    if (memberId.isNotBlank() && !selfIds.contains(memberId.trim().lowercase())) {
+                        val readMs = parseMemberReadTimestampMillis(obj)
+                        if (readMs != null && (maxRead == null || readMs > maxRead)) {
+                            maxRead = readMs
+                        }
+                    }
+                }
+                maxRead
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    private fun parseMemberReadTimestampMillis(obj: JSONObject): Long? {
+        val candidates = listOf("last_read_at", "read_at", "seen_at", "last_viewed_at", "last_seen_at")
+        for (key in candidates) {
+            if (obj.has(key) && !obj.isNull(key)) {
+                val raw = obj.optString(key)
+                if (raw.isNotBlank() && raw != "null") {
+                    return parseTimestampMillis(raw)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun fetchPeerMetadataForRooms(
         roomIds: Set<String>,
         currentUserId: String,
         messagesByRoom: Map<String, List<ChatMessageRowDto>> = emptyMap()
-    ): Map<String, ChatProfileDto> {
-        if (roomIds.isEmpty()) return emptyMap()
+    ): PeerRoomsMetadata {
+        if (roomIds.isEmpty()) return PeerRoomsMetadata(emptyMap(), emptyMap())
         val selfIds = collectSelfUserIds(currentUserId)
         return try {
             val peerIdByRoom = mutableMapOf<String, String>()
+            val lastReadByRoom = mutableMapOf<String, Long>()
             val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
             val (code, body) = execute(buildRequest("/rest/v1/chat_members?room_id=in.($inList)&select=*"))
             if (code in 200..299) {
@@ -682,6 +806,13 @@ object SupabaseChatService {
                     val memberId = obj.optString("user_id").ifBlank { obj.optString("member_id") }
                     if (roomId.isNotBlank() && memberId.isNotBlank() && !selfIds.contains(memberId.trim().lowercase())) {
                         peerIdByRoom[roomId] = memberId
+                        val readMs = parseMemberReadTimestampMillis(obj)
+                        if (readMs != null) {
+                            val prev = lastReadByRoom[roomId]
+                            if (prev == null || readMs > prev) {
+                                lastReadByRoom[roomId] = readMs
+                            }
+                        }
                     }
                 }
             }
@@ -697,7 +828,7 @@ object SupabaseChatService {
                 }
             }
             val uniquePeerIds = peerIdByRoom.values.toSet()
-            if (uniquePeerIds.isEmpty()) return emptyMap()
+            if (uniquePeerIds.isEmpty()) return PeerRoomsMetadata(emptyMap(), lastReadByRoom)
 
             val peerIn = uniquePeerIds.joinToString(",") { encodeQueryValue(it) }
             var (pCode, pBody) = execute(buildRequest("/rest/v1/chat_profiles?id=in.($peerIn)&select=*"))
@@ -707,9 +838,12 @@ object SupabaseChatService {
                 pBody = alt.second
             }
             if (pCode !in 200..299) {
-                return peerIdByRoom.mapValues { (_, uid) ->
-                    ChatProfileDto(id = uid, username = null, displayName = "Chat")
-                }
+                return PeerRoomsMetadata(
+                    profilesByRoom = peerIdByRoom.mapValues { (_, uid) ->
+                        ChatProfileDto(id = uid, username = null, displayName = "Chat")
+                    },
+                    lastReadAtByRoom = lastReadByRoom
+                )
             }
             val profilesArr = JSONArray(pBody.ifBlank { "[]" })
             val profileMap = mutableMapOf<String, ChatProfileDto>()
@@ -724,11 +858,14 @@ object SupabaseChatService {
                 val avatar = obj.optString("avatar_url").takeIf { it.isNotBlank() && it != "null" }
                 profileMap[pid] = ChatProfileDto(id = pid, username = uname, displayName = dName, avatarUrl = avatar)
             }
-            peerIdByRoom.mapValues { (_, uid) ->
-                profileMap[uid] ?: ChatProfileDto(id = uid, username = null, displayName = "Chat")
-            }
+            PeerRoomsMetadata(
+                profilesByRoom = peerIdByRoom.mapValues { (_, uid) ->
+                    profileMap[uid] ?: ChatProfileDto(id = uid, username = null, displayName = "Chat")
+                },
+                lastReadAtByRoom = lastReadByRoom
+            )
         } catch (_: Exception) {
-            emptyMap()
+            PeerRoomsMetadata(emptyMap(), emptyMap())
         }
     }
 
@@ -755,15 +892,35 @@ object SupabaseChatService {
         val isEdited = obj.optBoolean("is_edited", false) ||
             (editedMillis != null && editedMillis > createdAtMillis + 1500L && !isDeleted)
 
+        val readByOther = obj.optJSONArray("read_by")?.let { arr ->
+            (0 until arr.length()).any { idx ->
+                val uid = arr.optString(idx)
+                uid.isNotBlank() && !uid.equals(senderId, ignoreCase = true)
+            }
+        } ?: false
         val status = when {
+            readByOther -> "READ"
+            obj.optBoolean("is_read", false) || obj.optBoolean("read", false) || obj.optBoolean("seen", false) -> "READ"
             !obj.isNull("read_at") && obj.optString("read_at").isNotBlank() -> "READ"
+            !obj.isNull("seen_at") && obj.optString("seen_at").isNotBlank() -> "READ"
             obj.optString("status").equals("read", ignoreCase = true) -> "READ"
             obj.optString("delivery_status").equals("READ", ignoreCase = true) -> "READ"
+            obj.optBoolean("is_delivered", false) || obj.optBoolean("delivered", false) -> "DELIVERED"
             !obj.isNull("delivered_at") && obj.optString("delivered_at").isNotBlank() -> "DELIVERED"
             obj.optString("status").equals("delivered", ignoreCase = true) -> "DELIVERED"
             obj.optString("delivery_status").equals("DELIVERED", ignoreCase = true) -> "DELIVERED"
             else -> "SENT"
         }
+
+        val audioPath = obj.optString("audio_path")
+            .takeIf { it.isNotBlank() && it != "null" }
+        val rawType = obj.optString("message_type")
+            .ifBlank { if (!audioPath.isNullOrBlank()) "VOICE" else "TEXT" }
+            .uppercase()
+        val voiceDurationSec = obj.optInt("voice_duration_sec", 0).coerceAtLeast(0)
+        val waveformCsv = obj.optString("waveform_csv")
+            .takeIf { it.isNotBlank() && it != "null" }
+            .orEmpty()
 
         return ChatMessageRowDto(
             id = id,
@@ -775,7 +932,11 @@ object SupabaseChatService {
             editedAtMillis = editedMillis,
             isEdited = isEdited,
             isDeleted = isDeleted,
-            deliveryStatus = status
+            deliveryStatus = status,
+            messageType = rawType,
+            audioPath = audioPath,
+            voiceDurationSec = voiceDurationSec,
+            waveformCsv = waveformCsv
         )
     }
 

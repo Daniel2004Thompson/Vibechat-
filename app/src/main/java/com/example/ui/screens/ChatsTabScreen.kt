@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DoneAll
@@ -65,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.ConversationEntity
+import com.example.data.local.LatestMessageStatus
 import com.example.data.local.UserProfileEntity
 import com.example.ui.components.ExactUserSearchState
 import com.example.ui.components.ExactUsernameSearchCard
@@ -89,6 +91,7 @@ fun ChatsTabScreen(
     exactUserSearchState: ExactUserSearchState = ExactUserSearchState.Idle,
     isStartingExactChat: Boolean = false,
     onlineUserIds: Set<String> = emptySet(),
+    latestMessageStatuses: Map<String, LatestMessageStatus> = emptyMap(),
     onSearchExactUser: (String) -> Unit = {},
     onStartChatByExactUsername: (String) -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
@@ -105,6 +108,12 @@ fun ChatsTabScreen(
     var actionDialogTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val totalUnread = remember(conversations) { conversations.sumOf { it.unreadCount } }
+    val selfTokens = remember(currentUserId, currentEmail, currentCanonicalId) {
+        setOf(currentUserId, currentEmail, currentCanonicalId)
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         VibeMainScreenBackdrop(isDark = isDark)
@@ -523,12 +532,31 @@ fun ChatsTabScreen(
                                                 )
                                             }
                                         } else if (preview.isNotBlank()) {
-                                            Icon(
-                                                imageVector = Icons.Default.DoneAll,
-                                                contentDescription = "Delivered",
-                                                tint = VibeBlue,
-                                                modifier = Modifier.size(17.dp)
-                                            )
+                                            val latestStatus = latestMessageStatuses[conv.id]
+                                            val isLastOutgoing = latestStatus != null &&
+                                                selfTokens.contains(latestStatus.senderId.trim().lowercase())
+                                            if (isLastOutgoing && latestStatus != null && latestStatus.messageType != "DELETED") {
+                                                when (latestStatus.deliveryStatus.uppercase()) {
+                                                    "READ" -> Icon(
+                                                        imageVector = Icons.Default.DoneAll,
+                                                        contentDescription = "Read",
+                                                        tint = VibeBlue,
+                                                        modifier = Modifier.size(17.dp)
+                                                    )
+                                                    "DELIVERED" -> Icon(
+                                                        imageVector = Icons.Default.DoneAll,
+                                                        contentDescription = "Delivered",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(17.dp)
+                                                    )
+                                                    else -> Icon(
+                                                        imageVector = Icons.Default.Check,
+                                                        contentDescription = "Sent",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }

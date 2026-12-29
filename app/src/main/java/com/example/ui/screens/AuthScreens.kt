@@ -1,16 +1,9 @@
 package com.example.ui.screens
 
-import android.accounts.AccountManager
-import android.app.Activity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -48,7 +41,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -75,9 +67,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.ui.components.VibeAuthTopBar
@@ -99,9 +88,7 @@ import com.example.ui.theme.VibePlaceholder
 import com.example.ui.theme.VibeSlateText
 import com.example.util.GoogleAuthManager
 import com.example.util.GoogleSignInResult
-import com.example.util.OAuthLaunchCheck
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private enum class AuthStep {
     SIGN_IN,
@@ -120,110 +107,38 @@ fun AuthFlowScreen(
     onSignUpEmail: (String, String, String, String, String, String, () -> Unit) -> Unit,
     onRequestOtp: (String, String, String, () -> Unit) -> Unit,
     onVerifyOtp: (String, String, String, String, String) -> Unit,
-    onSignInGoogle: (String, String, String, String?) -> Unit = { _, _, _, _ -> },
+    onSignInGoogle: (String, String, String, String, String?) -> Unit = { _, _, _, _, _ -> },
     onRequestPasswordReset: (String, () -> Unit) -> Unit = { _, _ -> },
     onVerifyPasswordReset: (String, String, String) -> Unit = { _, _, _ -> },
     onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val lifecycleOwner = LocalLifecycleOwner.current
+    var isGoogleSignInLoading by remember { mutableStateOf(false) }
 
-    var showGoogleChooserScreen by rememberSaveable { mutableStateOf(false) }
-    var googleAuthMode by rememberSaveable { mutableStateOf(GoogleAuthMode.SIGN_IN) }
-    var autoLaunchedPickerForEmpty by rememberSaveable { mutableStateOf(false) }
-    var isLaunchingGoogleOAuth by remember { mutableStateOf(false) }
-    var awaitingBrowserOAuthReturn by remember { mutableStateOf(false) }
-    var showRedirectSetupHelp by remember { mutableStateOf(false) }
-    var googleAuthError by remember { mutableStateOf<String?>(null) }
-    var accountRefreshTrigger by remember { mutableIntStateOf(0) }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                if (awaitingBrowserOAuthReturn) {
-                    awaitingBrowserOAuthReturn = false
-                    showRedirectSetupHelp = true
+    val openGoogleAuth: () -> Unit = {
+        if (!isGoogleSignInLoading) {
+            isGoogleSignInLoading = true
+            GoogleAuthManager.launchGoogleSignIn(
+                context = context,
+                scope = coroutineScope
+            ) { result ->
+                isGoogleSignInLoading = false
+                when (result) {
+                    is GoogleSignInResult.Success -> {
+                        onSignInGoogle(
+                            result.idToken,
+                            result.rawNonce,
+                            result.email,
+                            result.displayName,
+                            result.avatarUrl
+                        )
+                    }
+                    is GoogleSignInResult.Error -> {
+                        onShowMessage(result.message)
+                    }
+                    GoogleSignInResult.Cancelled -> Unit
                 }
-                isLaunchingGoogleOAuth = false
-                accountRefreshTrigger++
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    val startOfficialGoogleOAuth: (String?) -> Unit = { loginHint ->
-        googleAuthError = null
-        showRedirectSetupHelp = false
-        isLaunchingGoogleOAuth = true
-        coroutineScope.launch {
-            val check = GoogleAuthManager.checkOAuthRedirectHealth(loginHint)
-            if (check is OAuthLaunchCheck.BlockedLegacyRedirect) {
-                isLaunchingGoogleOAuth = false
-                showRedirectSetupHelp = true
-                googleAuthError = "Blocked redirect to stopped legacy link (${check.blockedHost}). Update your Supabase redirect URL below."
-                return@launch
-            }
-            try {
-                awaitingBrowserOAuthReturn = true
-                GoogleAuthManager.launchGoogleOAuthWeb(context, loginHint = loginHint)
-            } catch (_: Exception) {
-                awaitingBrowserOAuthReturn = false
-                isLaunchingGoogleOAuth = false
-                googleAuthError = "No browser app found to complete Google sign-in securely. Please enable or install a browser and try again."
-            }
-        }
-    }
-
-    val accountChooserLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val selectedEmail = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
-            if (!selectedEmail.isNullOrBlank()) {
-                val cleanEmail = selectedEmail.trim().lowercase()
-                GoogleAuthManager.rememberDeviceGoogleAccount(context, cleanEmail)
-                accountRefreshTrigger++
-                startOfficialGoogleOAuth(cleanEmail)
-            }
-        }
-    }
-
-    val openGoogleAuth: (GoogleAuthMode) -> Unit = { mode ->
-        googleAuthMode = mode
-        googleAuthError = null
-        showRedirectSetupHelp = false
-        GoogleAuthManager.launchGoogleSignIn(
-            context = context,
-            scope = coroutineScope,
-            onFallbackToChooser = {
-                accountRefreshTrigger++
-                showGoogleChooserScreen = true
-            }
-        ) { result ->
-            when (result) {
-                is GoogleSignInResult.Success -> {
-                    GoogleAuthManager.rememberDeviceGoogleAccount(
-                        context,
-                        result.email,
-                        result.displayName,
-                        result.avatarUrl
-                    )
-                    accountRefreshTrigger++
-                    showGoogleChooserScreen = false
-                    onSignInGoogle(
-                        result.idToken,
-                        result.email,
-                        result.displayName,
-                        result.avatarUrl
-                    )
-                }
-                is GoogleSignInResult.Error -> {
-                    googleAuthError = result.message
-                    onShowMessage(result.message)
-                }
-                GoogleSignInResult.Cancelled -> Unit
             }
         }
     }
@@ -277,7 +192,7 @@ fun AuthFlowScreen(
                         onPasswordChange = { password = it },
                         rememberMe = rememberMe,
                         onRememberMeChange = { rememberMe = it },
-                        isLoading = isLoading,
+                        isLoading = isLoading || isGoogleSignInLoading,
                         onRequestSignInCode = {
                             val cleanId = loginIdentifier.trim()
                             if (cleanId.isBlank()) {
@@ -305,7 +220,7 @@ fun AuthFlowScreen(
                             resetEmail = if (loginIdentifier.contains("@")) loginIdentifier.trim() else ""
                             step = AuthStep.FORGOT_PASSWORD
                         },
-                        onGoogleClick = { openGoogleAuth(GoogleAuthMode.SIGN_IN) },
+                        onGoogleClick = openGoogleAuth,
                         onGoToSignUp = {
                             password = ""
                             confirmPassword = ""
@@ -327,7 +242,7 @@ fun AuthFlowScreen(
                         onPasswordChange = { password = it },
                         confirmPassword = confirmPassword,
                         onConfirmPasswordChange = { confirmPassword = it },
-                        isLoading = isLoading,
+                        isLoading = isLoading || isGoogleSignInLoading,
                         onSignUp = {
                             val cleanName = fullName.trim()
                             val cleanHandle = username.trim().removePrefix("@")
@@ -356,7 +271,7 @@ fun AuthFlowScreen(
                                 }
                             }
                         },
-                        onGoogleClick = { openGoogleAuth(GoogleAuthMode.SIGN_UP) },
+                        onGoogleClick = openGoogleAuth,
                         onGoToSignIn = { step = AuthStep.SIGN_IN }
                     )
                 }
@@ -449,55 +364,6 @@ fun AuthFlowScreen(
                     )
                 }
             }
-        }
-
-        AnimatedVisibility(
-            visible = showGoogleChooserScreen,
-            enter = fadeIn() + slideInVertically { it / 12 },
-            exit = fadeOut() + slideOutVertically { it / 12 }
-        ) {
-            val deviceAccounts = remember(context, accountRefreshTrigger, showGoogleChooserScreen) {
-                GoogleAuthManager.getVisibleDeviceGoogleAccounts(context)
-            }
-            val openDeviceAccountPicker: () -> Unit = {
-                googleAuthError = null
-                try {
-                    val pickerIntent = GoogleAuthManager.createGoogleAccountPickerIntent(context)
-                    if (pickerIntent.resolveActivity(context.packageManager) != null) {
-                        accountChooserLauncher.launch(pickerIntent)
-                    }
-                } catch (_: Exception) {
-                    // Stay safely on VibeChat's GoogleAccountChooserScreen when OS picker is unavailable
-                }
-            }
-            LaunchedEffect(showGoogleChooserScreen) {
-                if (showGoogleChooserScreen && deviceAccounts.isEmpty() && !autoLaunchedPickerForEmpty) {
-                    autoLaunchedPickerForEmpty = true
-                    openDeviceAccountPicker()
-                }
-            }
-            GoogleAccountChooserScreen(
-                accounts = deviceAccounts,
-                isLoading = isLoading || isLaunchingGoogleOAuth,
-                errorMessage = googleAuthError,
-                authMode = googleAuthMode,
-                showRedirectSetupHelp = showRedirectSetupHelp,
-                onAccountSelected = { account ->
-                    startOfficialGoogleOAuth(account.email)
-                },
-                onPickDeviceAccount = openDeviceAccountPicker,
-                onUseAnotherAccount = {
-                    startOfficialGoogleOAuth(null)
-                },
-                onClose = {
-                    showGoogleChooserScreen = false
-                    autoLaunchedPickerForEmpty = false
-                    isLaunchingGoogleOAuth = false
-                    awaitingBrowserOAuthReturn = false
-                    showRedirectSetupHelp = false
-                    googleAuthError = null
-                }
-            )
         }
     }
 }

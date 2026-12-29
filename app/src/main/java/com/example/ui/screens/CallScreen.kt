@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,10 +42,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +58,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,9 +69,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.ui.components.VibeAvatar
 import com.example.ui.theme.VibeBlue
 import com.example.util.DateUtils
-import com.example.util.WebRtcCallManager
-import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
+import com.example.util.LiveKitCallManager
+import io.livekit.android.renderer.TextureViewRenderer
+import livekit.org.webrtc.RendererCommon
 
 enum class CallPhase {
     IDLE,
@@ -94,12 +101,12 @@ data class ActiveCallUiState(
 )
 
 /**
- * Full-screen WhatsApp / Telegram / VibeChat Voice & Video Call overlay backed by WebRtcCallManager.
+ * Full-screen Voice & Video Call overlay backed by LiveKitCallManager.
  */
 @Composable
 fun CallScreen(
     state: ActiveCallUiState,
-    webRtcCallManager: WebRtcCallManager,
+    liveKitCallManager: LiveKitCallManager,
     onAcceptCall: () -> Unit,
     onDeclineCall: () -> Unit,
     onEndCall: () -> Unit,
@@ -117,14 +124,27 @@ fun CallScreen(
         }
     }
 
-    val hasRemoteVideo by webRtcCallManager.hasRemoteVideo.collectAsState()
-    val isFrontCamera by webRtcCallManager.isFrontCamera.collectAsState()
+    val hasRemoteVideo by liveKitCallManager.hasRemoteVideo.collectAsState()
+    val isFrontCamera by liveKitCallManager.isFrontCamera.collectAsState()
     val isInspection = LocalInspectionMode.current
 
     val showRemoteVideo = state.isVideo && state.phase == CallPhase.CONNECTED && hasRemoteVideo && !state.isPeerCameraOff
-    val showLocalPip = state.isVideo &&
+    val showLocalVideo = state.isVideo &&
         (state.phase == CallPhase.OUTGOING_RINGING || state.phase == CallPhase.CONNECTING || state.phase == CallPhase.CONNECTED) &&
         !state.isCameraOff
+
+    var isLocalFullScreen by remember(state.callId) { mutableStateOf(false) }
+    LaunchedEffect(showLocalVideo) {
+        if (!showLocalVideo) {
+            isLocalFullScreen = false
+        }
+    }
+
+    val showingLocalFull = showLocalVideo && isLocalFullScreen
+    val showingRemoteFull = showRemoteVideo && !showingLocalFull
+    val showFullScreenVideo = showingLocalFull || showingRemoteFull
+    val showLocalPip = showLocalVideo && !showingLocalFull
+    val showRemotePip = showRemoteVideo && showingLocalFull
 
     val pulseTransition = rememberInfiniteTransition(label = "call_pulse")
     val ringScale1 by pulseTransition.animateFloat(
@@ -159,24 +179,60 @@ fun CallScreen(
             )
             .testTag("active_call_screen")
     ) {
-        // Remote Video Surface (full-screen when connected with remote video)
-        if (showRemoteVideo && !isInspection) {
-            val eglCtx = remember { webRtcCallManager.getEglContext() }
-            if (eglCtx != null) {
+        // Full-Screen Video Surface (remote by default when connected, or local when user taps the PiP)
+        if (showingLocalFull) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = "Exit full screen camera"
+                    ) { isLocalFullScreen = false }
+                    .semantics { contentDescription = "Tap to minimize your video" }
+                    .testTag("call_fullscreen_local_video")
+            ) {
+                if (!isInspection) {
+                    key("local_full") {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureViewRenderer(ctx).apply {
+                                    runCatching {
+                                        setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                        setEnableHardwareScaler(true)
+                                        setMirror(isFrontCamera)
+                                        liveKitCallManager.attachLocalRenderer(this)
+                                    }
+                                }
+                            },
+                            update = { view ->
+                                runCatching { view.setMirror(isFrontCamera) }
+                            },
+                            onRelease = { view ->
+                                runCatching {
+                                    liveKitCallManager.detachLocalRenderer(view)
+                                    view.release()
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+        } else if (showingRemoteFull && !isInspection) {
+            key("remote_full") {
                 AndroidView(
                     factory = { ctx ->
-                        SurfaceViewRenderer(ctx).apply {
+                        TextureViewRenderer(ctx).apply {
                             runCatching {
-                                init(eglCtx, null)
                                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
                                 setEnableHardwareScaler(true)
-                                webRtcCallManager.attachRemoteRenderer(this)
+                                liveKitCallManager.attachRemoteRenderer(this)
                             }
                         }
                     },
                     onRelease = { view ->
                         runCatching {
-                            webRtcCallManager.attachRemoteRenderer(null)
+                            liveKitCallManager.detachRemoteRenderer(view)
                             view.release()
                         }
                     },
@@ -186,7 +242,7 @@ fun CallScreen(
         }
 
         // Subtle dark scrim over video for readable controls
-        if (showRemoteVideo) {
+        if (showFullScreenVideo) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -234,7 +290,7 @@ fun CallScreen(
                             modifier = Modifier.size(13.dp)
                         )
                         Text(
-                            text = if (state.isVideo) "WebRTC Video Call" else "WebRTC Voice Call",
+                            text = if (state.isVideo) "Encrypted Video Call" else "Encrypted Voice Call",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.92f),
                             fontWeight = FontWeight.Medium
@@ -242,7 +298,7 @@ fun CallScreen(
                     }
                 }
 
-                if (showRemoteVideo) {
+                if (showFullScreenVideo) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = state.peerName.ifBlank { "VibeChat User" },
@@ -261,7 +317,7 @@ fun CallScreen(
             }
 
             // Center Avatar (Voice Call, Ringing, Connecting, or Peer Camera Off)
-            if (!showRemoteVideo) {
+            if (!showFullScreenVideo) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
@@ -474,44 +530,81 @@ fun CallScreen(
             }
         }
 
-        // Local Camera PiP Preview (Video Calls)
-        if (showLocalPip && !isInspection) {
-            val eglCtx = remember { webRtcCallManager.getEglContext() }
-            if (eglCtx != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .statusBarsPadding()
-                        .padding(top = 64.dp, end = 16.dp)
-                        .width(104.dp)
-                        .height(148.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .border(2.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
-                        .background(Color.Black)
-                ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            SurfaceViewRenderer(ctx).apply {
-                                runCatching {
-                                    init(eglCtx, null)
-                                    setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                                    setMirror(isFrontCamera)
-                                    setZOrderMediaOverlay(true)
-                                    webRtcCallManager.attachLocalRenderer(this)
-                                }
-                            }
-                        },
-                        update = { view ->
-                            runCatching { view.setMirror(isFrontCamera) }
-                        },
-                        onRelease = { view ->
-                            runCatching {
-                                webRtcCallManager.attachLocalRenderer(null)
-                                view.release()
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+        // Top-right PiP Preview (tap to show full face or swap between local and remote video)
+        if ((showLocalPip || showRemotePip)) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 64.dp, end = 16.dp)
+                    .width(104.dp)
+                    .height(148.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .border(2.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+                    .background(Color.Black)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (showLocalPip) "Show full face" else "Show remote video full screen"
+                    ) {
+                        isLocalFullScreen = !isLocalFullScreen
+                    }
+                    .semantics {
+                        contentDescription = if (showLocalPip) {
+                            "Tap to view your camera full screen"
+                        } else {
+                            "Tap to view ${state.peerName.ifBlank { "caller" }} full screen"
+                        }
+                    }
+                    .testTag("call_pip_video")
+            ) {
+                if (!isInspection) {
+                    if (showLocalPip) {
+                        key("local_pip") {
+                            AndroidView(
+                                factory = { ctx ->
+                                    TextureViewRenderer(ctx).apply {
+                                        runCatching {
+                                            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                            setEnableHardwareScaler(true)
+                                            setMirror(isFrontCamera)
+                                            liveKitCallManager.attachLocalRenderer(this)
+                                        }
+                                    }
+                                },
+                                update = { view ->
+                                    runCatching { view.setMirror(isFrontCamera) }
+                                },
+                                onRelease = { view ->
+                                    runCatching {
+                                        liveKitCallManager.detachLocalRenderer(view)
+                                        view.release()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    } else if (showRemotePip) {
+                        key("remote_pip") {
+                            AndroidView(
+                                factory = { ctx ->
+                                    TextureViewRenderer(ctx).apply {
+                                        runCatching {
+                                            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                            setEnableHardwareScaler(true)
+                                            liveKitCallManager.attachRemoteRenderer(this)
+                                        }
+                                    }
+                                },
+                                onRelease = { view ->
+                                    runCatching {
+                                        liveKitCallManager.detachRemoteRenderer(view)
+                                        view.release()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
                 }
             }
         }

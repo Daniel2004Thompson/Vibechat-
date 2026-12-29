@@ -1,12 +1,14 @@
 package com.example
 
-import android.content.Intent
-import android.net.Uri
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.LaunchedEffect
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -116,42 +118,17 @@ private enum class OverlayRoute {
 }
 
 class MainActivity : ComponentActivity() {
-    private val pendingOAuthUriState = mutableStateOf<Uri?>(null)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        captureAuthCallbackIntent(intent)
         setContent {
-            val pendingOAuthUri by pendingOAuthUriState
-            VibeChatRootApp(
-                pendingOAuthUri = pendingOAuthUri,
-                onConsumeOAuthUri = { pendingOAuthUriState.value = null }
-            )
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        captureAuthCallbackIntent(intent)
-    }
-
-    private fun captureAuthCallbackIntent(intent: Intent?) {
-        val data = intent?.data ?: return
-        if (data.scheme.equals("vibechat", ignoreCase = true) &&
-            data.host.equals("auth-callback", ignoreCase = true)
-        ) {
-            pendingOAuthUriState.value = data
+            VibeChatRootApp()
         }
     }
 }
 
 @Composable
-fun VibeChatRootApp(
-    pendingOAuthUri: Uri? = null,
-    onConsumeOAuthUri: () -> Unit = {}
-) {
+fun VibeChatRootApp() {
     val context = LocalContext.current
     val viewModel: VibeChatViewModel = viewModel(
         factory = VibeChatViewModel.provideFactory(context)
@@ -175,6 +152,7 @@ fun VibeChatRootApp(
     val exactUserSearchState by viewModel.exactUserSearchState.collectAsStateWithLifecycle()
     val isStartingExactChat by viewModel.isStartingExactChat.collectAsStateWithLifecycle()
     val onlineUserIds by viewModel.onlineUserIds.collectAsStateWithLifecycle()
+    val latestMessageStatuses by viewModel.latestMessageStatuses.collectAsStateWithLifecycle()
     val typingByRoom by viewModel.typingByRoom.collectAsStateWithLifecycle()
     val blockedUserIds by viewModel.blockedUserIds.collectAsStateWithLifecycle()
     val editedMessageIds by viewModel.editedMessageIds.collectAsStateWithLifecycle()
@@ -185,6 +163,12 @@ fun VibeChatRootApp(
     val bannerMessage by viewModel.bannerNotification.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val isSyncingCloud by viewModel.isSyncingCloud.collectAsStateWithLifecycle()
+    val isStatusLoading by viewModel.isStatusLoading.collectAsStateWithLifecycle()
+    val isPostingStatus by viewModel.isPostingStatus.collectAsStateWithLifecycle()
+    val statusError by viewModel.statusError.collectAsStateWithLifecycle()
+    val statusViewersById by viewModel.statusViewersById.collectAsStateWithLifecycle()
+    val isStatusViewersLoading by viewModel.isStatusViewersLoading.collectAsStateWithLifecycle()
+    val statusViewersError by viewModel.statusViewersError.collectAsStateWithLifecycle()
 
     val spellCheckState by viewModel.spellCheckState.collectAsStateWithLifecycle()
     val smartRepliesState by viewModel.smartRepliesState.collectAsStateWithLifecycle()
@@ -206,17 +190,45 @@ fun VibeChatRootApp(
     var activeStatusGroup by remember { mutableStateOf<GroupedStatusUser?>(null) }
     var showSplashScreen by rememberSaveable { mutableStateOf(true) }
 
-    LaunchedEffect(pendingOAuthUri) {
-        val uri = pendingOAuthUri ?: return@LaunchedEffect
-        showSplashScreen = false
-        onConsumeOAuthUri()
-        viewModel.handleGoogleOAuthCallback(uri) {
-            overlayRoute = OverlayRoute.NONE
+    val totalUnreadChats = conversations.sumOf { it.unreadCount }
+    val unviewedStatusCount = groupedStatuses.count { it.hasUnviewed }
+
+    val callContext = LocalContext.current
+    var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val action = pendingCallAction
+        pendingCallAction = null
+        val allGranted = results.values.isNotEmpty() && results.values.all { it }
+        if (allGranted) {
+            action?.invoke()
+        } else {
+            val missingCamera = results[Manifest.permission.CAMERA] == false
+            val missingMic = results[Manifest.permission.RECORD_AUDIO] == false
+            val msg = when {
+                missingMic && missingCamera -> "Microphone and camera permissions are required for video calls"
+                missingCamera -> "Camera permission is required for video"
+                else -> "Microphone permission is required for calls"
+            }
+            viewModel.showBanner(msg)
         }
     }
 
-    val totalUnreadChats = conversations.sumOf { it.unreadCount }
-    val unviewedStatusCount = groupedStatuses.count { it.hasUnviewed }
+    fun runWithCallPermissions(needsCamera: Boolean, action: () -> Unit) {
+        val needed = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (needsCamera) add(Manifest.permission.CAMERA)
+        }.filter { perm ->
+            ContextCompat.checkSelfPermission(callContext, perm) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isEmpty()) {
+            action()
+        } else {
+            pendingCallAction = action
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
 
     VibeChatTheme(
         darkTheme = useDarkTheme,
@@ -246,8 +258,8 @@ fun VibeChatRootApp(
                             overlayRoute = OverlayRoute.NONE
                         }
                     },
-                    onSignInGoogle = { idToken, email, name, avatar ->
-                        viewModel.signInWithGoogle(idToken, email, name, avatar) {
+                    onSignInGoogle = { idToken, rawNonce, email, name, avatar ->
+                        viewModel.signInWithGoogle(idToken, rawNonce, email, name, avatar) {
                             overlayRoute = OverlayRoute.NONE
                         }
                     },
@@ -375,28 +387,32 @@ fun VibeChatRootApp(
                                 val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
                                 val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
                                 val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
-                                viewModel.startOutgoingCall(
-                                    roomId = roomId.orEmpty(),
-                                    peerUserId = targetId,
-                                    peerName = peerName,
-                                    peerAvatarColor = peerColor,
-                                    peerAvatarUri = peerAvatar,
-                                    isVideo = false
-                                )
+                                runWithCallPermissions(needsCamera = false) {
+                                    viewModel.startOutgoingCall(
+                                        roomId = roomId.orEmpty(),
+                                        peerUserId = targetId,
+                                        peerName = peerName,
+                                        peerAvatarColor = peerColor,
+                                        peerAvatarUri = peerAvatar,
+                                        isVideo = false
+                                    )
+                                }
                             },
                             onStartVideoCall = {
                                 val targetId = resolvedPeerId.orEmpty()
                                 val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
                                 val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
                                 val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
-                                viewModel.startOutgoingCall(
-                                    roomId = roomId.orEmpty(),
-                                    peerUserId = targetId,
-                                    peerName = peerName,
-                                    peerAvatarColor = peerColor,
-                                    peerAvatarUri = peerAvatar,
-                                    isVideo = true
-                                )
+                                runWithCallPermissions(needsCamera = true) {
+                                    viewModel.startOutgoingCall(
+                                        roomId = roomId.orEmpty(),
+                                        peerUserId = targetId,
+                                        peerName = peerName,
+                                        peerAvatarColor = peerColor,
+                                        peerAvatarUri = peerAvatar,
+                                        isVideo = true
+                                    )
+                                }
                             }
                         )
                     }
@@ -455,7 +471,12 @@ fun VibeChatRootApp(
 
                     OverlayRoute.CREATE_STATUS -> {
                         CreateStatusScreen(
-                            onBack = { overlayRoute = OverlayRoute.NONE },
+                            onBack = {
+                                viewModel.clearStatusError()
+                                overlayRoute = OverlayRoute.NONE
+                            },
+                            isPosting = isPostingStatus,
+                            errorMessage = statusError,
                             onPostStatus = { text, caption, uri, bg, font ->
                                 viewModel.createStatusStory(text, caption, uri, bg, font) {
                                     overlayRoute = OverlayRoute.NONE
@@ -466,7 +487,9 @@ fun VibeChatRootApp(
                     }
 
                     OverlayRoute.VIEW_STATUS -> {
-                        val group = activeStatusGroup
+                        val group = activeStatusGroup?.let { current ->
+                            groupedStatuses.firstOrNull { it.userId == current.userId } ?: current
+                        }
                         if (group != null) {
                             StatusStoryViewerScreen(
                                 group = group,
@@ -476,7 +499,11 @@ fun VibeChatRootApp(
                                 onReactOrReply = { story, reply ->
                                     viewModel.reactOrReplyToStatus(story, reply)
                                 },
-                                onDeleteStory = { viewModel.deleteStatusStory(it) }
+                                onDeleteStory = { viewModel.deleteStatusStory(it) },
+                                viewersByStoryId = statusViewersById,
+                                isViewersLoading = isStatusViewersLoading,
+                                viewersError = statusViewersError,
+                                onLoadViewers = { viewModel.loadStatusViewers(it) }
                             )
                         } else {
                             overlayRoute = OverlayRoute.NONE
@@ -668,6 +695,7 @@ fun VibeChatRootApp(
                                                     exactUserSearchState = exactUserSearchState,
                                                     isStartingExactChat = isStartingExactChat,
                                                     onlineUserIds = onlineUserIds,
+                                                    latestMessageStatuses = latestMessageStatuses,
                                                     onSearchExactUser = viewModel::searchExactUserByUsername,
                                                     onStartChatByExactUsername = { username ->
                                                         viewModel.startChatByExactUsername(username) {
@@ -704,7 +732,11 @@ fun VibeChatRootApp(
                                                 StatusTabScreen(
                                                     groupedStatuses = groupedStatuses,
                                                     session = session,
+                                                    isLoading = isStatusLoading,
+                                                    errorMessage = statusError,
+                                                    onRetry = { viewModel.refreshStatuses() },
                                                     onCreateStatusClick = {
+                                                        viewModel.clearStatusError()
                                                         overlayRoute = OverlayRoute.CREATE_STATUS
                                                     },
                                                     onOpenUserStories = { group ->
@@ -789,17 +821,29 @@ fun VibeChatRootApp(
                 }
             }
 
-            // Full-screen WebRTC Voice & Video Call Overlay (visible over all tabs)
+            // Full-screen LiveKit Voice & Video Call Overlay (visible over all tabs)
             if (callState.phase != com.example.ui.screens.CallPhase.IDLE) {
                 com.example.ui.screens.CallScreen(
                     state = callState,
-                    webRtcCallManager = viewModel.webRtcCallManager,
-                    onAcceptCall = viewModel::acceptIncomingCall,
+                    liveKitCallManager = viewModel.liveKitCallManager,
+                    onAcceptCall = {
+                        runWithCallPermissions(needsCamera = callState.isVideo) {
+                            viewModel.acceptIncomingCall()
+                        }
+                    },
                     onDeclineCall = viewModel::declineIncomingCall,
                     onEndCall = { viewModel.endActiveCall() },
                     onToggleMute = viewModel::toggleCallMute,
                     onToggleSpeaker = viewModel::toggleCallSpeaker,
-                    onToggleCamera = viewModel::toggleCallCamera,
+                    onToggleCamera = {
+                        if (callState.isCameraOff) {
+                            runWithCallPermissions(needsCamera = true) {
+                                viewModel.toggleCallCamera()
+                            }
+                        } else {
+                            viewModel.toggleCallCamera()
+                        }
+                    },
                     onSwitchCamera = viewModel::switchCallCamera
                 )
             }

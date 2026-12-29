@@ -229,7 +229,7 @@ fun SettingsTabScreen(
                                 contentAlignment = Alignment.BottomEnd
                             ) {
                                 VibeAvatar(
-                                    name = session.displayName.ifBlank { "Vibe User" },
+                                    name = session.displayName.ifBlank { session.username.ifBlank { "Vibe User" } },
                                     avatarColorHex = session.avatarColor,
                                     avatarUri = session.avatarUri,
                                     size = 58.dp,

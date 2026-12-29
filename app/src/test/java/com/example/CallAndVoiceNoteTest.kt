@@ -13,8 +13,8 @@ import com.example.ui.screens.ActiveCallUiState
 import com.example.ui.screens.CallPhase
 import com.example.ui.screens.CallScreen
 import com.example.ui.theme.VibeChatTheme
+import com.example.util.LiveKitCallManager
 import com.example.util.VoiceRecorderHelper
-import com.example.util.WebRtcCallManager
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -125,7 +125,7 @@ class CallAndVoiceNoteTest {
     @Test
     fun `incoming call screen shows accept and decline controls and invokes callbacks`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val manager = WebRtcCallManager(context)
+        val manager = LiveKitCallManager(context)
         var accepted = false
         var declined = false
 
@@ -140,7 +140,7 @@ class CallAndVoiceNoteTest {
                         peerName = "Daniel",
                         isVideo = true
                     ),
-                    webRtcCallManager = manager,
+                    liveKitCallManager = manager,
                     onAcceptCall = { accepted = true },
                     onDeclineCall = { declined = true },
                     onEndCall = {},
@@ -163,7 +163,7 @@ class CallAndVoiceNoteTest {
     @Test
     fun `connected video call screen shows full media controls`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val manager = WebRtcCallManager(context)
+        val manager = LiveKitCallManager(context)
         var muted = false
         var cameraToggled = false
         var ended = false
@@ -181,7 +181,7 @@ class CallAndVoiceNoteTest {
                         isCameraOff = true,
                         durationSec = 75
                     ),
-                    webRtcCallManager = manager,
+                    liveKitCallManager = manager,
                     onAcceptCall = {},
                     onDeclineCall = {},
                     onEndCall = { ended = true },
@@ -202,6 +202,51 @@ class CallAndVoiceNoteTest {
         assertTrue(muted)
         assertTrue(cameraToggled)
         assertTrue(ended)
+        manager.releaseAll()
+    }
+
+    @Test
+    fun `tapping top right camera preview expands local video full screen and tapping restores it`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = LiveKitCallManager(context)
+
+        composeTestRule.setContent {
+            VibeChatTheme(darkTheme = false) {
+                CallScreen(
+                    state = ActiveCallUiState(
+                        phase = CallPhase.OUTGOING_RINGING,
+                        callId = "call_out_pip_1",
+                        roomId = "room_dm_1",
+                        peerUserId = "u_miebaka",
+                        peerName = "Miebaka",
+                        isVideo = true,
+                        isCameraOff = false
+                    ),
+                    liveKitCallManager = manager,
+                    onAcceptCall = {},
+                    onDeclineCall = {},
+                    onEndCall = {},
+                    onToggleMute = {},
+                    onToggleSpeaker = {},
+                    onToggleCamera = {},
+                    onSwitchCamera = {}
+                )
+            }
+        }
+
+        // Default outgoing video call shows the top-right local preview PiP.
+        composeTestRule.onNodeWithTag("call_pip_video").assertIsDisplayed().performClick()
+        composeTestRule.waitForIdle()
+
+        // After tapping the PiP, local video fills the screen and the PiP hides (no remote video yet).
+        composeTestRule.onNodeWithTag("call_fullscreen_local_video").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("call_pip_video").assertDoesNotExist()
+
+        // Tapping the full-screen local video returns to the normal layout with the PiP preview.
+        composeTestRule.onNodeWithTag("call_fullscreen_local_video").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("call_pip_video").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("call_fullscreen_local_video").assertDoesNotExist()
         manager.releaseAll()
     }
 }

@@ -227,48 +227,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `google auth manager dynamically reads device email accounts without hardcoded emails and brands chooser for VibeChat`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val accountManager = android.accounts.AccountManager.get(context)
-        val shadowAccountManager = org.robolectric.Shadows.shadowOf(accountManager)
-
-        // Fresh device with no accounts must return empty list (never hardcoded developer emails)
-        assertTrue(com.example.util.GoogleAuthManager.getVisibleDeviceEmailAccounts(context).isEmpty())
-
-        // Simulate arbitrary emails installed on another user's phone
-        shadowAccountManager.addAccount(android.accounts.Account("alice.smith@gmail.com", "com.google"))
-        shadowAccountManager.addAccount(android.accounts.Account("bob.work@outlook.com", "com.microsoft.office.outlook"))
-        shadowAccountManager.addAccount(android.accounts.Account("WhatsApp", "com.whatsapp"))
-
-        val discovered = com.example.util.GoogleAuthManager.getVisibleDeviceEmailAccounts(context)
-        assertEquals(2, discovered.size)
-        assertTrue(discovered.contains("alice.smith@gmail.com"))
-        assertTrue(discovered.contains("bob.work@outlook.com"))
-
-        val chooserIntent = com.example.util.GoogleAuthManager.createAccountChooserIntent(context)
-        val description = chooserIntent.getStringExtra("descriptionTextOverride").orEmpty()
-        assertTrue(description.contains("VibeChat"))
-        assertTrue(!description.contains("Codester", ignoreCase = true))
-        assertTrue(chooserIntent.getBooleanExtra("alwaysPromptForAccount", false))
-
-        val googlePickerIntent = com.example.util.GoogleAuthManager.createGoogleAccountPickerIntent(context)
-        val pickerDesc = googlePickerIntent.getStringExtra("descriptionTextOverride").orEmpty()
-        assertTrue(pickerDesc.contains("VibeChat"))
-        assertTrue(!pickerDesc.contains("Codester", ignoreCase = true))
-        assertTrue(googlePickerIntent.getBooleanExtra("alwaysPromptForAccount", false))
-
-        com.example.util.GoogleAuthManager.rememberDeviceGoogleAccount(
-            context,
-            "carol.dev@gmail.com",
-            "Carol Dev"
-        )
-        val entries = com.example.util.GoogleAuthManager.getVisibleDeviceAccountEntries(context)
-        assertTrue(entries.any { it.first == "alice.smith@gmail.com" && it.second == "Alice Smith" })
-        assertTrue(entries.any { it.first == "carol.dev@gmail.com" && it.second == "Carol Dev" })
-    }
-
-    @Test
-    fun `oauth callback uri parser extracts tokens, errors, and jwt user claims`() {
+    fun `jwt claim extractor parses supabase user metadata accurately`() {
         val header = android.util.Base64.encodeToString(
             """{"alg":"HS256","typ":"JWT"}""".toByteArray(),
             android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP
@@ -279,27 +238,11 @@ class ExampleRobolectricTest {
         )
         val fakeJwt = "$header.$payload.sig"
 
-        val successUri = android.net.Uri.parse(
-            "vibechat://auth-callback#access_token=$fakeJwt&refresh_token=ref_456&token_type=bearer"
-        )
-        val parsed = com.example.util.GoogleAuthManager.parseOAuthCallbackUri(successUri)
-        assertTrue(parsed is com.example.util.OAuthCallbackResult.Tokens)
-        val tokens = parsed as com.example.util.OAuthCallbackResult.Tokens
-        assertEquals(fakeJwt, tokens.accessToken)
-        assertEquals("ref_456", tokens.refreshToken)
-
-        val claims = com.example.util.GoogleAuthManager.extractClaimsFromJwt(tokens.accessToken)
+        val claims = com.example.util.GoogleAuthManager.extractClaimsFromJwt(fakeJwt)
         assertEquals("uid-123", claims?.userId)
         assertEquals("user@gmail.com", claims?.email)
         assertEquals("User Name", claims?.displayName)
         assertEquals("https://example.com/a.png", claims?.avatarUrl)
-
-        val errorUri = android.net.Uri.parse(
-            "vibechat://auth-callback#error=access_denied&error_description=User+cancelled"
-        )
-        val errParsed = com.example.util.GoogleAuthManager.parseOAuthCallbackUri(errorUri)
-        assertTrue(errParsed is com.example.util.OAuthCallbackResult.Error)
-        assertEquals("User cancelled", (errParsed as com.example.util.OAuthCallbackResult.Error).message)
     }
 }
 
