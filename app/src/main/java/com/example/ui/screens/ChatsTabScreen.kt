@@ -133,7 +133,10 @@ fun ChatsTabScreen(
                     VibeChatInlineHeaderLogo(
                         logoSize = 36.dp,
                         fontSize = 24.sp,
-                        useThemeOnDark = true
+                        useThemeOnDark = true,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp)
                     )
 
                     Surface(

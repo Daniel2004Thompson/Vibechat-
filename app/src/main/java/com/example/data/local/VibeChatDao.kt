@@ -149,6 +149,9 @@ interface VibeChatDao {
     @Query("DELETE FROM messages")
     suspend fun clearAllMessages()
 
+    @Query("DELETE FROM user_profiles")
+    suspend fun clearAllProfiles()
+
     // --- Status Stories ---
     @Query("SELECT * FROM status_stories WHERE expiresAtMillis > :nowMillis ORDER BY createdAtMillis DESC")
     fun observeActiveStatusStories(nowMillis: Long): Flow<List<StatusStoryEntity>>
@@ -167,6 +170,9 @@ interface VibeChatDao {
 
     @Query("DELETE FROM status_stories WHERE id = :statusId")
     suspend fun deleteStatusById(statusId: String)
+
+    @Query("DELETE FROM status_stories")
+    suspend fun clearAllStatuses()
 
     // --- Mock Data Purge Queries ---
     @Query("DELETE FROM conversations WHERE id IN ('conv_maya', 'conv_group_launch', 'conv_liam', 'conv_group_music', 'conv_zara') OR id LIKE 'conv_mock%' OR id LIKE 'mock_%'")

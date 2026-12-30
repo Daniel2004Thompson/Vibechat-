@@ -12,17 +12,23 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -169,7 +175,7 @@ fun CallScreen(
         CallPhase.IDLE -> ""
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(
@@ -179,6 +185,18 @@ fun CallScreen(
             )
             .testTag("active_call_screen")
     ) {
+        val screenW = maxWidth
+        val screenH = maxHeight
+        val isCompactWidth = screenW < 360.dp
+        val isCompactHeight = screenH < 640.dp
+        val avatarOuterSize = (minOf(screenW, screenH) * 0.30f).coerceIn(88.dp, 132.dp)
+        val avatarPulseSize = avatarOuterSize + 14.dp
+        val avatarInnerSize = (avatarOuterSize - 8.dp).coerceAtLeast(80.dp)
+        val pipWidth = (screenW * 0.25f).coerceIn(82.dp, 114.dp)
+        val pipHeight = (pipWidth * 1.4f).coerceAtMost(screenH * 0.26f)
+        val controlCircleSize = if (isCompactWidth) 48.dp else 54.dp
+        val endCircleSize = if (isCompactWidth) 50.dp else 56.dp
+        val incomingCircleSize = if (isCompactHeight || isCompactWidth) 58.dp else 68.dp
         // Full-Screen Video Surface (remote by default when connected, or local when user taps the PiP)
         if (showingLocalFull) {
             Box(
@@ -264,7 +282,11 @@ fun CallScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 18.dp),
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                .padding(
+                    horizontal = if (isCompactWidth) 14.dp else 24.dp,
+                    vertical = if (isCompactHeight) 12.dp else 18.dp
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -329,7 +351,7 @@ fun CallScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(146.dp)
+                                    .size(avatarPulseSize)
                                     .scale(ringScale1)
                                     .clip(CircleShape)
                                     .background(Color(0xFF38BDF8).copy(alpha = ringAlpha1))
@@ -337,7 +359,7 @@ fun CallScreen(
                         }
                         Box(
                             modifier = Modifier
-                                .size(132.dp)
+                                .size(avatarOuterSize)
                                 .clip(CircleShape)
                                 .border(3.dp, Color.White.copy(alpha = 0.35f), CircleShape),
                             contentAlignment = Alignment.Center
@@ -346,12 +368,12 @@ fun CallScreen(
                                 name = state.peerName.ifBlank { "User" },
                                 avatarColorHex = state.peerAvatarColor,
                                 avatarUri = state.peerAvatarUri,
-                                size = 124.dp
+                                size = avatarInnerSize
                             )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(22.dp))
+                    Spacer(modifier = Modifier.height(if (isCompactHeight) 12.dp else 22.dp))
 
                     Text(
                         text = state.peerName.ifBlank { "VibeChat User" },
@@ -424,7 +446,7 @@ fun CallScreen(
                         IconButton(
                             onClick = onDeclineCall,
                             modifier = Modifier
-                                .size(68.dp)
+                                .size(incomingCircleSize)
                                 .clip(CircleShape)
                                 .background(Color(0xFFEF4444))
                                 .testTag("call_decline_button")
@@ -444,7 +466,7 @@ fun CallScreen(
                         IconButton(
                             onClick = onAcceptCall,
                             modifier = Modifier
-                                .size(68.dp)
+                                .size(incomingCircleSize)
                                 .clip(CircleShape)
                                 .background(Color(0xFF22C55E))
                                 .testTag("call_accept_button")
@@ -472,7 +494,7 @@ fun CallScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 14.dp),
+                            .padding(horizontal = if (isCompactWidth) 6.dp else 12.dp, vertical = if (isCompactHeight) 10.dp else 14.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -481,6 +503,7 @@ fun CallScreen(
                             contentDescription = if (state.isSpeakerOn) "Turn speaker off" else "Turn speaker on",
                             active = state.isSpeakerOn,
                             onClick = onToggleSpeaker,
+                            buttonSize = controlCircleSize,
                             testTag = "call_speaker_button"
                         )
 
@@ -490,6 +513,7 @@ fun CallScreen(
                                 contentDescription = if (state.isCameraOff) "Turn camera on" else "Turn camera off",
                                 active = state.isCameraOff,
                                 onClick = onToggleCamera,
+                                buttonSize = controlCircleSize,
                                 testTag = "call_camera_toggle_button"
                             )
 
@@ -498,6 +522,7 @@ fun CallScreen(
                                 contentDescription = "Switch camera",
                                 active = false,
                                 onClick = onSwitchCamera,
+                                buttonSize = controlCircleSize,
                                 testTag = "call_switch_camera_button"
                             )
                         }
@@ -507,13 +532,14 @@ fun CallScreen(
                             contentDescription = if (state.isMicMuted) "Unmute microphone" else "Mute microphone",
                             active = state.isMicMuted,
                             onClick = onToggleMute,
+                            buttonSize = controlCircleSize,
                             testTag = "call_mute_button"
                         )
 
                         IconButton(
                             onClick = onEndCall,
                             modifier = Modifier
-                                .size(56.dp)
+                                .size(endCircleSize)
                                 .clip(CircleShape)
                                 .background(Color(0xFFEF4444))
                                 .testTag("call_end_button")
@@ -522,7 +548,7 @@ fun CallScreen(
                                 imageVector = Icons.Default.CallEnd,
                                 contentDescription = "End call",
                                 tint = Color.White,
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(if (isCompactWidth) 24.dp else 28.dp)
                             )
                         }
                     }
@@ -536,9 +562,10 @@ fun CallScreen(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
-                    .padding(top = 64.dp, end = 16.dp)
-                    .width(104.dp)
-                    .height(148.dp)
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                    .padding(top = if (isCompactHeight) 48.dp else 64.dp, end = 16.dp)
+                    .width(pipWidth)
+                    .height(pipHeight)
                     .clip(RoundedCornerShape(18.dp))
                     .border(2.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
                     .background(Color.Black)
@@ -617,12 +644,13 @@ private fun CallControlCircle(
     contentDescription: String,
     active: Boolean,
     onClick: () -> Unit,
-    testTag: String
+    testTag: String,
+    buttonSize: androidx.compose.ui.unit.Dp = 54.dp
 ) {
     IconButton(
         onClick = onClick,
         modifier = Modifier
-            .size(54.dp)
+            .size(buttonSize)
             .clip(CircleShape)
             .background(if (active) Color.White else VibeBlue.copy(alpha = 0.45f))
             .testTag(testTag)
@@ -631,7 +659,7 @@ private fun CallControlCircle(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (active) Color(0xFF0B1F44) else Color.White,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.size(if (buttonSize < 52.dp) 22.dp else 24.dp)
         )
     }
 }

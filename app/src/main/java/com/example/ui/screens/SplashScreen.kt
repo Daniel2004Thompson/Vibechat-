@@ -92,64 +92,72 @@ fun SplashScreen(
         VibeWaveBackgroundSignUp()
         VibeWaveBackgroundSoftBottom(includeBlueRightAccent = true)
 
-        Column(
+        androidx.compose.foundation.layout.BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 24.dp, vertical = 20.dp)
         ) {
-            Spacer(modifier = Modifier.height(32.dp))
+            val isCompactHeight = maxHeight < 560.dp
+            val logoSize = minOf(maxWidth * 0.24f, maxHeight * 0.14f).coerceIn(58.dp, 96.dp)
+            val titleSize = if (maxWidth < 340.dp || isCompactHeight) 30.sp else 38.sp
 
-            Box(
-                modifier = Modifier
-                    .scale(scaleAnim.value)
-                    .alpha(alphaAnim.value),
-                contentAlignment = Alignment.Center
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                VibeChatBrandHeader(
-                    logoSize = 96.dp,
-                    titleSize = 38.sp,
-                    showTagline = true,
-                    tagline = "Connect • Chat • Be You"
-                )
-            }
+                Spacer(modifier = Modifier.height(if (isCompactHeight) 8.dp else 32.dp))
 
-            AnimatedVisibility(
-                visible = showFooter,
-                enter = fadeIn(animationSpec = tween(350))
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(bottom = 24.dp)
+                Box(
+                    modifier = Modifier
+                        .scale(scaleAnim.value)
+                        .alpha(alphaAnim.value),
+                    contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(26.dp),
-                        color = VibeBlue,
-                        strokeWidth = 2.6.dp
+                    VibeChatBrandHeader(
+                        logoSize = logoSize,
+                        titleSize = titleSize,
+                        showTagline = true,
+                        tagline = "Connect • Chat • Be You"
                     )
+                }
 
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                AnimatedVisibility(
+                    visible = showFooter,
+                    enter = fadeIn(animationSpec = tween(350))
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(bottom = if (isCompactHeight) 8.dp else 24.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.VerifiedUser,
-                            contentDescription = null,
-                            tint = VibeBlue,
-                            modifier = Modifier.size(16.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(26.dp),
+                            color = VibeBlue,
+                            strokeWidth = 2.6.dp
                         )
-                        Text(
-                            text = "Secure Messaging • VibeChat",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VibeSlateText,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center
-                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = null,
+                                tint = VibeBlue,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Secure Messaging • VibeChat",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VibeSlateText,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             }

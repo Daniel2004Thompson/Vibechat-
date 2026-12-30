@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -609,7 +610,7 @@ fun CreateStatusScreen(
 
     val bgColor = parseHexColor(currentBgHex)
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(
@@ -625,7 +626,7 @@ fun CreateStatusScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -666,22 +667,29 @@ fun CreateStatusScreen(
             SupabaseStatusService.isVideoUriOrPath(mediaUri, selectedMime)
         }
 
-        // Center Status Composer
-        Column(
+        // Center Status Composer (never overlaps top bar or bottom composer on small phones / keyboard)
+        BoxWithConstraints(
             modifier = Modifier
-                .align(Alignment.Center)
-                .fillMaxWidth()
-                .padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.Center
         ) {
-            if (!mediaUri.isNullOrBlank()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(240.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(Color.Black.copy(alpha = 0.45f))
-                ) {
+            val previewHeight = (maxHeight * 0.56f).coerceIn(130.dp, 260.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (!mediaUri.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(previewHeight)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Color.Black.copy(alpha = 0.45f))
+                    ) {
                     if (isSelectedVideo) {
                         Column(
                             modifier = Modifier.align(Alignment.Center),
@@ -761,14 +769,14 @@ fun CreateStatusScreen(
                     .fillMaxWidth()
                     .testTag("status_text_input")
             )
+            }
         }
 
         // Bottom Caption & Post Bar
         Column(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (!errorMessage.isNullOrBlank()) {
@@ -964,99 +972,113 @@ fun StatusStoryViewerScreen(
             .navigationBarsPadding()
             .imePadding()
     ) {
-        // Top Segmented Progress Bars + Header
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Segmented Progress Bars + Header
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
-                stories.forEachIndexed { idx, _ ->
-                    val segProgress = when {
-                        idx < safeIndex -> 1f
-                        idx == safeIndex -> animatedProgress
-                        else -> 0f
-                    }
-                    LinearProgressIndicator(
-                        progress = { segProgress },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(50)),
-                        color = Color.White,
-                        trackColor = Color.White.copy(alpha = 0.3f)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    VibeAvatar(
-                        name = currentStory.userName,
-                        avatarColorHex = currentStory.userAvatarColor,
-                        avatarUri = group.userAvatarUri,
-                        size = 42.dp
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = currentStory.userName,
-                            style = MaterialTheme.typography.titleMedium,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    stories.forEachIndexed { idx, _ ->
+                        val segProgress = when {
+                            idx < safeIndex -> 1f
+                            idx == safeIndex -> animatedProgress
+                            else -> 0f
+                        }
+                        LinearProgressIndicator(
+                            progress = { segProgress },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(50)),
                             color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = DateUtils.formatRelativeTime(currentStory.createdAtMillis),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.75f)
+                            trackColor = Color.White.copy(alpha = 0.3f)
                         )
                     }
                 }
 
-                Row {
-                    if (currentStory.userId == currentUserId || currentStory.userId == "user_me") {
-                        IconButton(
-                            onClick = {
-                                onDeleteStory(currentStory.id)
-                                onClose()
-                            }
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete status", tint = Color.White)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        VibeAvatar(
+                            name = currentStory.userName,
+                            avatarColorHex = currentStory.userAvatarColor,
+                            avatarUri = group.userAvatarUri,
+                            size = 42.dp
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = currentStory.userName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = DateUtils.formatRelativeTime(currentStory.createdAtMillis),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.75f),
+                                maxLines = 1
+                            )
                         }
                     }
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.Default.Close, contentDescription = "Close viewer", tint = Color.White)
+
+                    Row {
+                        if (currentStory.userId == currentUserId || currentStory.userId == "user_me") {
+                            IconButton(
+                                onClick = {
+                                    onDeleteStory(currentStory.id)
+                                    onClose()
+                                }
+                            ) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete status", tint = Color.White)
+                            }
+                        }
+                        IconButton(onClick = onClose) {
+                            Icon(Icons.Default.Close, contentDescription = "Close viewer", tint = Color.White)
+                        }
                     }
                 }
             }
-        }
 
-        // Story Body Content
-        Column(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .fillMaxWidth()
-                .padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            if (!currentStory.mediaUri.isNullOrBlank()) {
-                Box(
+            // Story Body Content
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                val viewerMediaHeight = (maxHeight * 0.62f).coerceIn(150.dp, 360.dp)
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(280.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color.Black.copy(alpha = 0.35f)),
-                    contentAlignment = Alignment.Center
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    if (!currentStory.mediaUri.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(viewerMediaHeight)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Color.Black.copy(alpha = 0.35f)),
+                            contentAlignment = Alignment.Center
+                        ) {
                     when {
                         isMediaLoading -> {
                             CircularProgressIndicator(
@@ -1151,14 +1173,14 @@ fun StatusStoryViewerScreen(
                     )
                 }
             }
+            }
         }
 
         // Bottom Views / Reactions & Reply Composer
         Column(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (isOwner || currentStory.reactionsList().isNotEmpty()) {
@@ -1269,6 +1291,7 @@ fun StatusStoryViewerScreen(
                     )
                 }
             }
+        }
         }
 
         if (showViewersSheet && isOwner) {

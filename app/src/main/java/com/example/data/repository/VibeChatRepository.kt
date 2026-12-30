@@ -253,6 +253,7 @@ class VibeChatRepository(
                 val bio = (meta["bio"] as? String) ?: matchedProfile?.bio ?: "Hey there! I'm vibing on VibeChat ✨"
 
                 SupabaseClientManager.currentAccessToken = body.accessToken
+                clearCachedChatsForSignOut()
                 ensureSeededForUser(uid, cleanEmail, displayName, username, bio, avatarColor)
                 pushProfileToSupabase(
                     UserProfileEntity(
@@ -265,7 +266,6 @@ class VibeChatRepository(
                         avatarUri = avatarUrl
                     )
                 )
-                syncWithSupabase(uid, cleanEmail)
 
                 return@withContext Result.success(
                     AuthResultData(
@@ -369,6 +369,7 @@ class VibeChatRepository(
                 val body = response.body()
                 val uid = body?.user?.id ?: body?.id ?: "user_${UUID.randomUUID().toString().take(8)}"
                 SupabaseClientManager.currentAccessToken = body?.accessToken
+                clearCachedChatsForSignOut()
                 ensureSeededForUser(uid, cleanEmail, cleanName, cleanUsername, cleanBio, avatarColor)
                 pushProfileToSupabase(
                     UserProfileEntity(
@@ -380,7 +381,6 @@ class VibeChatRepository(
                         avatarColor = avatarColor
                     )
                 )
-                syncWithSupabase(uid, cleanEmail)
                 return@withContext Result.success(
                     AuthResultData(
                         userId = uid,
@@ -522,8 +522,8 @@ class VibeChatRepository(
                     ?: cleanEmail.substringBefore("@")
 
                 SupabaseClientManager.currentAccessToken = token
+                clearCachedChatsForSignOut()
                 ensureSeededForUser(uid, cleanEmail, resolvedName, resolvedHandle, "Hey there! I'm vibing on VibeChat ✨", "#10B981")
-                syncWithSupabase(uid, cleanEmail)
 
                 return@withContext Result.success(
                     AuthResultData(
@@ -601,6 +601,7 @@ class VibeChatRepository(
                         ?: cleanEmail.substringBefore("@")
                 }
                 SupabaseClientManager.currentAccessToken = body.accessToken
+                clearCachedChatsForSignOut()
                 ensureSeededForUser(uid, cleanEmail, resolvedName, resolvedHandle, "Hey there! I'm vibing on VibeChat ✨", avatarColor)
                 pushProfileToSupabase(
                     UserProfileEntity(
@@ -612,7 +613,6 @@ class VibeChatRepository(
                         avatarColor = avatarColor
                     )
                 )
-                syncWithSupabase(uid, cleanEmail)
                 return@withContext Result.success(
                     AuthResultData(
                         userId = uid,
@@ -843,6 +843,7 @@ class VibeChatRepository(
                 avatarUri = remoteAvatar,
                 isOnline = true
             )
+            clearCachedChatsForSignOut()
             ensureSeededForUser(
                 userId = remoteUid,
                 email = remoteEmail,
@@ -852,7 +853,6 @@ class VibeChatRepository(
                 avatarColor = resolvedColor
             )
             pushProfileToSupabase(entity, remoteAvatar)
-            syncWithSupabase(remoteUid, remoteEmail)
 
             Result.success(
                 AuthResultData(
@@ -939,6 +939,7 @@ class VibeChatRepository(
             avatarUri = metaAvatar,
             isOnline = true
         )
+        clearCachedChatsForSignOut()
         ensureSeededForUser(
             userId = uid,
             email = cleanEmail,
@@ -948,7 +949,6 @@ class VibeChatRepository(
             avatarColor = resolvedColor
         )
         pushProfileToSupabase(entity, metaAvatar)
-        syncWithSupabase(uid, cleanEmail)
 
         Result.success(
             AuthResultData(
@@ -1032,6 +1032,7 @@ class VibeChatRepository(
             }
 
             // 3. Pull Conversations
+            val relevantConvIds = mutableSetOf<String>()
             val convResp = api.getConversations()
             if (convResp.isSuccessful) {
                 val remoteConvs = convResp.body().orEmpty().map { dto ->
@@ -1057,33 +1058,48 @@ class VibeChatRepository(
                         it.id.contains(myCanonical) ||
                         it.id.contains(currentUserId)
                 }
+                relevantConvIds.addAll(relevantConvs.map { it.id })
                 if (relevantConvs.isNotEmpty()) {
                     dao.upsertConversations(relevantConvs)
                 }
             }
+            // Include already-known conversations belonging to this user
+            val selfTokens = setOf(currentUserId, currentUserEmail, myCanonical)
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            dao.getAllConversationsOnce()
+                .filter { conv ->
+                    conv.isGroup ||
+                        conv.participantIds().any { selfTokens.contains(it.trim().lowercase()) } ||
+                        selfTokens.any { conv.id.lowercase().contains(it) }
+                }
+                .forEach { relevantConvIds.add(it.id) }
 
-            // 4. Pull Messages
+            // 4. Pull Messages (scoped strictly to this user's conversations)
             val msgResp = api.getMessages()
             if (msgResp.isSuccessful) {
-                val remoteMsgs = msgResp.body().orEmpty().map { dto ->
-                    MessageEntity(
-                        id = dto.id,
-                        conversationId = dto.conversationId,
-                        senderId = dto.senderId,
-                        senderName = dto.senderName,
-                        senderAvatarColor = dto.senderAvatarColor,
-                        content = dto.content,
-                        messageType = dto.messageType,
-                        mediaUri = dto.mediaUri,
-                        voiceDurationSec = dto.voiceDurationSec,
-                        waveformCsv = dto.waveformCsv,
-                        replyToMessageId = dto.replyToMessageId,
-                        replyToSenderName = dto.replyToSenderName,
-                        replyToPreview = dto.replyToPreview,
-                        reactionsCsv = dto.reactionsCsv,
-                        createdAtMillis = dto.createdAtMillis
-                    )
-                }
+                val remoteMsgs = msgResp.body().orEmpty()
+                    .filter { dto -> dto.conversationId in relevantConvIds }
+                    .map { dto ->
+                        MessageEntity(
+                            id = dto.id,
+                            conversationId = dto.conversationId,
+                            senderId = dto.senderId,
+                            senderName = dto.senderName,
+                            senderAvatarColor = dto.senderAvatarColor,
+                            content = dto.content,
+                            messageType = dto.messageType,
+                            mediaUri = dto.mediaUri,
+                            voiceDurationSec = dto.voiceDurationSec,
+                            waveformCsv = dto.waveformCsv,
+                            replyToMessageId = dto.replyToMessageId,
+                            replyToSenderName = dto.replyToSenderName,
+                            replyToPreview = dto.replyToPreview,
+                            reactionsCsv = dto.reactionsCsv,
+                            createdAtMillis = dto.createdAtMillis
+                        )
+                    }
                 if (remoteMsgs.isNotEmpty()) {
                     dao.upsertMessages(remoteMsgs)
                 }
@@ -2238,6 +2254,8 @@ class VibeChatRepository(
     suspend fun clearCachedChatsForSignOut() = withContext(Dispatchers.IO) {
         dao.clearAllMessages()
         dao.clearAllConversations()
+        dao.clearAllStatuses()
+        dao.clearAllProfiles()
     }
 
     suspend fun syncChatMessagesForRoom(

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -250,7 +252,9 @@ fun VibeAuthTopBar(
         }
         VibeChatFullLogo(
             height = 56.dp,
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 52.dp)
         )
     }
 }
@@ -733,7 +737,9 @@ fun VibeOutlinedTextField(
             Text(
                 text = placeholder,
                 color = VibePlaceholder,
-                style = MaterialTheme.typography.bodyMedium
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         },
         leadingIcon = {
@@ -768,7 +774,8 @@ fun VibeOutlinedTextField(
                             text = trailingActionText,
                             color = if (trailingActionEnabled) VibeBlue else VibePlaceholder,
                             fontWeight = FontWeight.SemiBold,
-                            style = MaterialTheme.typography.labelLarge
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1
                         )
                     }
                 }
@@ -821,7 +828,7 @@ fun VibePrimaryButton(
         elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp, pressedElevation = 1.dp),
         modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .heightIn(min = 52.dp)
             .let { if (testTag != null) it.testTag(testTag) else it }
     ) {
         if (isLoading) {
@@ -835,7 +842,9 @@ fun VibePrimaryButton(
                 text = text,
                 style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
                 fontWeight = FontWeight.Bold,
-                color = Color.White
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -857,7 +866,7 @@ fun VibeGoogleButton(
         enabled = enabled,
         modifier = modifier
             .fillMaxWidth()
-            .height(50.dp)
+            .heightIn(min = 50.dp)
             .testTag(testTag),
         shape = RoundedCornerShape(12.dp),
         colors = ButtonDefaults.outlinedButtonColors(
@@ -880,7 +889,9 @@ fun VibeGoogleButton(
                 text = text,
                 style = MaterialTheme.typography.titleSmall.copy(fontSize = 15.sp),
                 fontWeight = FontWeight.SemiBold,
-                color = VibeNavy
+                color = VibeNavy,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

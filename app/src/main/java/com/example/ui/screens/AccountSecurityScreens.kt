@@ -3,16 +3,22 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -81,28 +87,35 @@ fun ChangeEmailScreen(
     ) {
         VibeWaveBackgroundSoftBottom(includeBlueRightAccent = true)
 
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .imePadding()
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            VibeAuthTopBar(
-                onBack = onBack,
-                backButtonTag = "change_email_back_button"
-            )
-
+            val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+            val topGap = if (maxHeight < 640.dp) 14.dp else 28.dp
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 480.dp)
-                    .padding(horizontal = 24.dp),
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(28.dp))
+                VibeAuthTopBar(
+                    onBack = onBack,
+                    backButtonTag = "change_email_back_button"
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 480.dp)
+                        .padding(horizontal = horizontalPad),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Spacer(modifier = Modifier.height(topGap))
 
                 Text(
                     text = "Change Email Address",
@@ -184,8 +197,9 @@ fun ChangeEmailScreen(
                     text = "For your security, a verification code will be sent to your new email address."
                 )
 
-                Spacer(modifier = Modifier.height(48.dp))
+                Spacer(modifier = Modifier.height(40.dp))
             }
+        }
         }
     }
 }
@@ -217,28 +231,35 @@ fun ChangePasswordScreen(
     ) {
         VibeWaveBackgroundSoftBottom(includeBlueRightAccent = true)
 
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .imePadding()
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            VibeAuthTopBar(
-                onBack = onBack,
-                backButtonTag = "change_password_back_button"
-            )
-
+            val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+            val topGap = if (maxHeight < 640.dp) 14.dp else 28.dp
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 480.dp)
-                    .padding(horizontal = 24.dp),
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(28.dp))
+                VibeAuthTopBar(
+                    onBack = onBack,
+                    backButtonTag = "change_password_back_button"
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 480.dp)
+                        .padding(horizontal = horizontalPad),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Spacer(modifier = Modifier.height(topGap))
 
                 Text(
                     text = "Change Password",
@@ -326,8 +347,9 @@ fun ChangePasswordScreen(
                     text = "Choose a strong password with at least 6 characters to protect your chats and account."
                 )
 
-                Spacer(modifier = Modifier.height(48.dp))
+                Spacer(modifier = Modifier.height(40.dp))
             }
+        }
         }
     }
 }

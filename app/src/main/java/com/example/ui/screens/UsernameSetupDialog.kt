@@ -6,8 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AlternateEmail
 import androidx.compose.material3.MaterialTheme
@@ -52,11 +56,16 @@ fun SetUsernameRequiredDialog(
         onDismissRequest = { /* Username is required before chatting */ },
         properties = DialogProperties(
             dismissOnBackPress = false,
-            dismissOnClickOutside = false
+            dismissOnClickOutside = false,
+            usePlatformDefaultWidth = false
         )
     ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 16.dp)
+                .widthIn(max = 420.dp)
+                .imePadding(),
             shape = RoundedCornerShape(24.dp),
             color = Color.White,
             shadowElevation = 8.dp
@@ -65,11 +74,12 @@ fun SetUsernameRequiredDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color.White)
-                    .padding(24.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                VibeChatFullLogo(height = 84.dp)
+                VibeChatFullLogo(height = 72.dp)
 
                 Text(
                     text = "Set Your Username",

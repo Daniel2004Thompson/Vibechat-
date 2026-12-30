@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -874,7 +875,7 @@ fun SettingsTabScreen(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.height(220.dp)
+                        modifier = Modifier.heightIn(max = 220.dp)
                     ) {
                         items(blockedContacts, key = { it.id }) { contact ->
                             Row(
@@ -1346,7 +1347,7 @@ fun SettingsTabScreen(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.height(260.dp)
+                        modifier = Modifier.heightIn(max = 260.dp)
                     ) {
                         items(starredMessages, key = { it.id }) { msg ->
                             Surface(
@@ -1397,7 +1398,7 @@ fun SettingsTabScreen(
             text = {
                 Column(
                     modifier = Modifier
-                        .height(360.dp)
+                        .heightIn(max = 320.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(

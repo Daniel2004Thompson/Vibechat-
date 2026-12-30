@@ -186,6 +186,7 @@ class VibeChatViewModel(
 
     private val hiddenMessageIds = mutableSetOf<String>()
     private var typingIdleJob: Job? = null
+    private var sessionInitJob: Job? = null
     private var realtimeEventsJob: Job? = null
     private var callEventsJob: Job? = null
     private var statusEventsJob: Job? = null
@@ -370,6 +371,7 @@ class VibeChatViewModel(
         realtimeEventsJob = viewModelScope.launch {
             realtimeClient.incomingEvents.collect { event ->
                 val session = sessionState.value
+                if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return@collect
                 when (event) {
                     is com.example.data.remote.RealtimeMessageEvent.Insert -> {
                         val dto = event.message
@@ -434,6 +436,7 @@ class VibeChatViewModel(
         statusEventsJob?.cancel()
         statusEventsJob = viewModelScope.launch {
             realtimeClient.incomingStatusEvents.collect { event ->
+                if (sessionState.value.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return@collect
                 when (event) {
                     is com.example.data.remote.RealtimeStatusEvent.Insert -> {
                         if (!_blockedUserIds.value.contains(event.status.userId)) {
@@ -455,6 +458,7 @@ class VibeChatViewModel(
         statusReactionEventsJob?.cancel()
         statusReactionEventsJob = viewModelScope.launch {
             realtimeClient.incomingStatusReactionEvents.collect { event ->
+                if (sessionState.value.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return@collect
                 val statusId = when (event) {
                     is com.example.data.remote.RealtimeStatusReactionEvent.Upsert -> event.reaction.statusId
                     is com.example.data.remote.RealtimeStatusReactionEvent.Delete -> event.statusId
@@ -500,9 +504,12 @@ class VibeChatViewModel(
         localDisplayName: String = ""
     ) {
         if (userId.isBlank() || accessToken.isNullOrBlank()) return
+        sessionInitJob?.cancel()
         SupabaseClientManager.currentAccessToken = accessToken
-        viewModelScope.launch {
+        sessionInitJob = viewModelScope.launch {
             val effectiveDisplayName = localDisplayName.ifBlank { sessionState.value.displayName }
+            fun isSessionStillActive(): Boolean =
+                SupabaseClientManager.currentAccessToken == accessToken
 
             // Connect realtime immediately so live incoming messages aren't delayed by profile checks
             realtimeClient.connect(userId, localUsername)
@@ -513,6 +520,7 @@ class VibeChatViewModel(
                 selfDisplayName = effectiveDisplayName,
                 selfUsername = localUsername
             )
+            if (!isSessionStillActive()) return@launch
 
             // Sync active statuses (RLS enforces 24h expiry, 1-on-1 contacts & bilateral blocks)
             refreshStatuses()
@@ -520,6 +528,7 @@ class VibeChatViewModel(
             // Load avatar_url directly from public.profiles (and username from chat_profiles)
             val profilesAvatarRes = com.example.data.remote.SupabaseAvatarService.fetchAvatarUrl(userId)
             val profileRes = com.example.data.remote.SupabaseChatService.fetchMyProfile(userId)
+            if (!isSessionStillActive()) return@launch
             val remoteProfile = profileRes.getOrNull()
             val remoteUsername = remoteProfile?.username?.trim().orEmpty()
             val remoteAvatar = when {
@@ -557,14 +566,17 @@ class VibeChatViewModel(
 
             // Load hidden messages and blocked users, then re-sync rooms cleanly if remote username changed
             val hiddenLoaded = com.example.data.remote.SupabaseChatService.fetchHiddenMessageIds()
+            if (!isSessionStillActive()) return@launch
             hiddenLoaded.onSuccess { hidden ->
                 hiddenMessageIds.clear()
                 hiddenMessageIds.addAll(hidden)
             }
             com.example.data.remote.SupabaseChatService.fetchBlockedUserIds().onSuccess { blocked ->
-                _blockedUserIds.value = blocked
+                if (isSessionStillActive()) {
+                    _blockedUserIds.value = blocked
+                }
             }
-            if (remoteUsername.isNotBlank() && remoteUsername != localUsername) {
+            if (isSessionStillActive() && remoteUsername.isNotBlank() && remoteUsername != localUsername) {
                 repository.syncChatRoomsFromSupabase(
                     currentUserId = userId,
                     selfDisplayName = effectiveDisplayName,
@@ -607,6 +619,7 @@ class VibeChatViewModel(
     override fun onCleared() {
         super.onCleared()
         typingIdleJob?.cancel()
+        sessionInitJob?.cancel()
         realtimeEventsJob?.cancel()
         callEventsJob?.cancel()
         statusEventsJob?.cancel()
@@ -1403,6 +1416,10 @@ class VibeChatViewModel(
 
     fun signOut(context: Context? = null) {
         viewModelScope.launch {
+            sessionInitJob?.cancel()
+            messagesJob?.cancel()
+            conversationJob?.cancel()
+            typingIdleJob?.cancel()
             callTimerJob?.cancel()
             callTimeoutJob?.cancel()
             callAutoDismissJob?.cancel()
@@ -1413,10 +1430,20 @@ class VibeChatViewModel(
             _needsUsernameSetup.value = false
             _usernameSetupError.value = null
             _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
+            searchChatPeopleJob?.cancel()
+            searchSupabaseJob?.cancel()
+            _chatPeopleSearchResults.value = emptyList()
+            _supabaseSearchResults.value = emptyList()
+            _chatSearchQuery.value = ""
+            _contactSearchQuery.value = ""
+            _selectedChatFilter.value = ChatFilterType.ALL
+            _selectedContactFilter.value = ContactFilterType.ALL
+            _replyingToMessage.value = null
             _activeConversationId.value = null
             _activeConversation.value = null
             _activeConversationMessages.value = emptyList()
             _blockedUserIds.value = emptySet()
+            _editedMessageIds.value = emptySet()
             _isStatusLoading.value = false
             _isPostingStatus.value = false
             _statusError.value = null
@@ -1424,14 +1451,10 @@ class VibeChatViewModel(
             _isStatusViewersLoading.value = false
             _statusViewersError.value = null
             hiddenMessageIds.clear()
-            val wasCloudSession = !sessionState.value.accessToken.isNullOrBlank() ||
-                !SupabaseClientManager.currentAccessToken.isNullOrBlank()
             SupabaseClientManager.currentAccessToken = null
             com.example.data.remote.SupabaseVoiceNoteService.clearCache()
             com.example.data.remote.SupabaseStatusService.clearCache()
-            if (wasCloudSession) {
-                repository.clearCachedChatsForSignOut()
-            }
+            repository.clearCachedChatsForSignOut()
             prefsRepository.clearSession()
             if (context != null) {
                 com.example.util.GoogleAuthManager.signOut(context, viewModelScope)

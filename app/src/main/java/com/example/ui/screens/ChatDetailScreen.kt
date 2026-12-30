@@ -1962,74 +1962,80 @@ private fun MessageBubbleItem(
         else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
     }
 
-    Column(
+    androidx.compose.foundation.layout.BoxWithConstraints(
         modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
+        contentAlignment = if (isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
     ) {
-        Card(
-            modifier = Modifier
-                .widthIn(min = 110.dp, max = 310.dp)
-                .clip(bubbleShape)
-                .combinedClickable(
-                    onClick = onLongPress,
-                    onLongClick = onLongPress
-                ),
-            shape = bubbleShape,
-            border = bubbleBorder,
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-            colors = CardDefaults.cardColors(containerColor = bubbleContainerColor)
+        val bubbleMaxWidth = (maxWidth * 0.80f).coerceIn(220.dp, 420.dp)
+        val imageHeight = (bubbleMaxWidth * 0.62f).coerceIn(140.dp, 260.dp)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                if (isGroup && !isOutgoing) {
-                    Text(
-                        text = message.senderName,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = parseHexColor(message.senderAvatarColor),
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                }
+            Card(
+                modifier = Modifier
+                    .widthIn(min = 88.dp, max = bubbleMaxWidth)
+                    .clip(bubbleShape)
+                    .combinedClickable(
+                        onClick = onLongPress,
+                        onLongClick = onLongPress
+                    ),
+                shape = bubbleShape,
+                border = bubbleBorder,
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                colors = CardDefaults.cardColors(containerColor = bubbleContainerColor)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    if (isGroup && !isOutgoing) {
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = parseHexColor(message.senderAvatarColor),
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                    }
 
-                // Reply Quote Preview inside bubble
-                if (!message.replyToPreview.isNullOrBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color.Black.copy(alpha = 0.16f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Text(
-                                text = message.replyToSenderName ?: "Reply",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = message.replyToPreview,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = bubbleTextColor.copy(alpha = 0.85f),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                    // Reply Quote Preview inside bubble
+                    if (!message.replyToPreview.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.Black.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp)) {
+                                Text(
+                                    text = message.replyToSenderName ?: "Reply",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = message.replyToPreview,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = bubbleTextColor.copy(alpha = 0.85f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
-                }
 
-                // Image Attachment
-                if (message.messageType == "IMAGE" && !message.mediaUri.isNullOrBlank()) {
-                    AsyncImage(
-                        model = message.mediaUri,
-                        contentDescription = "Attached image",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(180.dp)
-                            .clip(RoundedCornerShape(14.dp)),
-                        contentScale = ContentScale.Crop
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                }
+                    // Image Attachment
+                    if (message.messageType == "IMAGE" && !message.mediaUri.isNullOrBlank()) {
+                        AsyncImage(
+                            model = message.mediaUri,
+                            contentDescription = "Attached image",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(imageHeight)
+                                .clip(RoundedCornerShape(14.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
 
                 // File Attachment Card
                 if (message.messageType == "FILE") {
@@ -2256,6 +2262,7 @@ private fun MessageBubbleItem(
                     }
                 }
             }
+        }
         }
     }
 }

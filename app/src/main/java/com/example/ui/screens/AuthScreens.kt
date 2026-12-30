@@ -10,20 +10,28 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -368,6 +376,7 @@ fun AuthFlowScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SignInWelcomeBackView(
     identifier: String,
@@ -386,11 +395,17 @@ private fun SignInWelcomeBackView(
     var showPassword by remember { mutableStateOf(false) }
     val isPreview = LocalInspectionMode.current
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
+        val heroHeight = (maxHeight * 0.28f).coerceIn(160.dp, 255.dp)
+        val isCompactHeight = maxHeight < 640.dp
+        val heroLogoSize = if (isCompactHeight || maxWidth < 360.dp) 56.dp else 70.dp
+        val heroTitleSize = if (isCompactHeight || maxWidth < 360.dp) 25.sp else 31.sp
+        val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -402,7 +417,7 @@ private fun SignInWelcomeBackView(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(255.dp)
+                    .height(heroHeight)
             ) {
                 if (isPreview) {
                     Image(
@@ -439,12 +454,13 @@ private fun SignInWelcomeBackView(
 
                 VibeChatBrandHeader(
                     onDarkBackground = true,
-                    logoSize = 70.dp,
-                    titleSize = 31.sp,
+                    logoSize = heroLogoSize,
+                    titleSize = heroTitleSize,
                     modifier = Modifier
                         .align(Alignment.Center)
                         .statusBarsPadding()
-                        .padding(bottom = 14.dp)
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                        .padding(bottom = 14.dp, start = 16.dp, end = 16.dp)
                 )
             }
 
@@ -452,16 +468,17 @@ private fun SignInWelcomeBackView(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .offset(y = (-28).dp)
+                    .offset(y = (-24).dp)
                     .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
                     .background(Color.White)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                         .widthIn(max = 480.dp)
                         .align(Alignment.TopCenter)
-                        .padding(horizontal = 24.dp, vertical = 26.dp)
+                        .padding(horizontal = horizontalPad, vertical = if (isCompactHeight) 20.dp else 26.dp)
                 ) {
                     Text(
                         text = "Welcome Back",
@@ -504,14 +521,15 @@ private fun SignInWelcomeBackView(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.Center
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
+                                .align(Alignment.CenterVertically)
                                 .clickable { onRememberMeChange(!rememberMe) }
                                 .padding(vertical = 4.dp)
                         ) {
@@ -528,19 +546,23 @@ private fun SignInWelcomeBackView(
                                 text = "Remember Me",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = VibeNavy,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
 
                         TextButton(
                             onClick = onForgotPassword,
-                            modifier = Modifier.testTag("forgot_password_link")
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .testTag("forgot_password_link")
                         ) {
                             Text(
                                 text = "Forgot Password?",
                                 color = VibeBlue,
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                     }
@@ -594,19 +616,22 @@ private fun SignInWelcomeBackView(
 
                     Spacer(modifier = Modifier.height(18.dp))
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.Center
                     ) {
                         Text(
                             text = "Don't have an account? ",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = VibeSlateText
+                            color = VibeSlateText,
+                            modifier = Modifier.align(Alignment.CenterVertically)
                         )
                         TextButton(
                             onClick = onGoToSignUp,
-                            modifier = Modifier.testTag("go_to_create_account_button")
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .testTag("go_to_create_account_button")
                         ) {
                             Text(
                                 text = "Sign Up",
@@ -631,6 +656,7 @@ private fun SignInWelcomeBackView(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CreateAccountView(
     fullName: String,
@@ -651,11 +677,16 @@ private fun CreateAccountView(
     var showPassword by remember { mutableStateOf(false) }
     var showConfirmPassword by remember { mutableStateOf(false) }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
+        val isCompactHeight = maxHeight < 660.dp
+        val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+        val logoSize = if (isCompactHeight || maxWidth < 360.dp) 52.dp else 68.dp
+        val titleSize = if (isCompactHeight || maxWidth < 360.dp) 24.sp else 30.sp
+
         VibeWaveBackgroundSignUp()
 
         Column(
@@ -663,6 +694,7 @@ private fun CreateAccountView(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .imePadding()
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -671,17 +703,17 @@ private fun CreateAccountView(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 480.dp)
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = horizontalPad),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(if (isCompactHeight) 14.dp else 28.dp))
 
                 VibeChatBrandHeader(
-                    logoSize = 68.dp,
-                    titleSize = 30.sp
+                    logoSize = logoSize,
+                    titleSize = titleSize
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(if (isCompactHeight) 12.dp else 20.dp))
 
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Text(
@@ -792,19 +824,22 @@ private fun CreateAccountView(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.Center
                 ) {
                     Text(
                         text = "Already have an account? ",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = VibeSlateText
+                        color = VibeSlateText,
+                        modifier = Modifier.align(Alignment.CenterVertically)
                     )
                     TextButton(
                         onClick = onGoToSignIn,
-                        modifier = Modifier.testTag("go_to_sign_in_button")
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .testTag("go_to_sign_in_button")
                     ) {
                         Text(
                             text = "Sign In",
@@ -815,7 +850,7 @@ private fun CreateAccountView(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(44.dp))
+                Spacer(modifier = Modifier.height(36.dp))
             }
         }
     }
@@ -829,11 +864,15 @@ private fun ForgotPasswordView(
     onSendCode: () -> Unit,
     onBack: () -> Unit
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
+        val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+        val illustrationSize = (maxHeight * 0.22f).coerceIn(112.dp, 190.dp)
+        val topGap = if (maxHeight < 640.dp) 10.dp else 22.dp
+
         VibeWaveBackgroundSoftBottom(includeBlueRightAccent = false)
 
         Column(
@@ -841,6 +880,7 @@ private fun ForgotPasswordView(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .imePadding()
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -854,12 +894,12 @@ private fun ForgotPasswordView(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 480.dp)
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = horizontalPad),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(22.dp))
+                Spacer(modifier = Modifier.height(topGap))
 
-                VibeResetEnvelopeIllustration(size = 190.dp)
+                VibeResetEnvelopeIllustration(size = illustrationSize)
 
                 Spacer(modifier = Modifier.height(14.dp))
 
@@ -932,11 +972,15 @@ private fun OtpVerifyView(
     onVerify: () -> Unit,
     onBack: () -> Unit
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
+        val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+        val illustrationSize = (maxHeight * 0.20f).coerceIn(104.dp, 170.dp)
+        val topGap = if (maxHeight < 640.dp) 8.dp else 16.dp
+
         VibeWaveBackgroundSoftBottom(includeBlueRightAccent = true)
 
         Column(
@@ -944,6 +988,7 @@ private fun OtpVerifyView(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .imePadding()
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -957,12 +1002,12 @@ private fun OtpVerifyView(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 480.dp)
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = horizontalPad),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(topGap))
 
-                VibeResetEnvelopeIllustration(size = 170.dp)
+                VibeResetEnvelopeIllustration(size = illustrationSize)
 
                 Spacer(modifier = Modifier.height(14.dp))
 
@@ -1044,11 +1089,14 @@ private fun ResetPasswordVerifyView(
 ) {
     var showPassword by remember { mutableStateOf(false) }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
+        val horizontalPad = if (maxWidth < 360.dp) 16.dp else 24.dp
+        val topGap = if (maxHeight < 640.dp) 12.dp else 24.dp
+
         VibeWaveBackgroundSoftBottom(includeBlueRightAccent = true)
 
         Column(
@@ -1056,6 +1104,7 @@ private fun ResetPasswordVerifyView(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .imePadding()
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -1069,10 +1118,10 @@ private fun ResetPasswordVerifyView(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 480.dp)
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = horizontalPad),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(topGap))
 
                 Text(
                     text = "Set New Password",

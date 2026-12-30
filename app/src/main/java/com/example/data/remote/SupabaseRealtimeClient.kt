@@ -147,11 +147,27 @@ class SupabaseRealtimeClient {
     @Synchronized
     fun connect(userId: String, username: String) {
         if (userId.isBlank()) return
+        val userChanged = activeUserId.isNotBlank() && !activeUserId.equals(userId, ignoreCase = true)
+        if (userChanged) {
+            heartbeatJob?.cancel()
+            reconnectJob?.cancel()
+            val oldSocket = webSocket
+            webSocket = null
+            oldSocket?.close(1000, "Account switched")
+            presenceMetas.clear()
+            _onlineUserIds.value = emptySet()
+            _typingByRoom.value = emptyMap()
+            activeRoomId = null
+            activeIsTyping = false
+            _connectionState.value = RealtimeConnectionState.DISCONNECTED
+        }
         activeUserId = userId
         activeUsername = username
         isStoppedByUser = false
-        if (_connectionState.value == RealtimeConnectionState.CONNECTED ||
-            _connectionState.value == RealtimeConnectionState.CONNECTING
+        if (!userChanged && (
+                _connectionState.value == RealtimeConnectionState.CONNECTED ||
+                    _connectionState.value == RealtimeConnectionState.CONNECTING
+                )
         ) {
             sendAccessTokenUpdate()
             trackPresence(activeRoomId, activeIsTyping)
@@ -165,8 +181,13 @@ class SupabaseRealtimeClient {
         isStoppedByUser = true
         heartbeatJob?.cancel()
         reconnectJob?.cancel()
-        webSocket?.close(1000, "Signed out")
+        val oldSocket = webSocket
         webSocket = null
+        oldSocket?.close(1000, "Signed out")
+        activeUserId = ""
+        activeUsername = ""
+        activeRoomId = null
+        activeIsTyping = false
         presenceMetas.clear()
         _onlineUserIds.value = emptySet()
         _typingByRoom.value = emptyMap()
@@ -252,29 +273,34 @@ class SupabaseRealtimeClient {
             .build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== webSocket) {
+                    ws.close(1000, "Stale socket")
+                    return
+                }
                 reconnectAttempt = 0
                 _connectionState.value = RealtimeConnectionState.CONNECTED
-                joinChatChannel(webSocket)
-                joinCallsChannel(webSocket)
-                joinStatusesChannel(webSocket)
-                startHeartbeat(webSocket)
+                joinChatChannel(ws)
+                joinCallsChannel(ws)
+                joinStatusesChannel(ws)
+                startHeartbeat(ws)
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
+            override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== webSocket) return
                 handleFrame(text)
             }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(1000, null)
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                handleDisconnect()
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                handleDisconnect(ws)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                handleDisconnect()
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                handleDisconnect(ws)
             }
         })
     }
@@ -403,7 +429,10 @@ class SupabaseRealtimeClient {
         }
     }
 
-    private fun handleDisconnect() {
+    @Synchronized
+    private fun handleDisconnect(source: WebSocket) {
+        // Ignore async close/failure callbacks from a previously replaced/signed-out socket
+        if (source !== webSocket) return
         heartbeatJob?.cancel()
         webSocket = null
         _connectionState.value = RealtimeConnectionState.DISCONNECTED

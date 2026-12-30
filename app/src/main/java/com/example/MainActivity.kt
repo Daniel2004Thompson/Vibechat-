@@ -25,15 +25,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesomeMotion
@@ -70,6 +75,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -561,7 +567,8 @@ fun VibeChatRootApp() {
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .height(66.dp),
+                                                        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                                        .heightIn(min = 66.dp),
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {
                                                     MainTab.entries.forEach { tab ->
@@ -575,8 +582,9 @@ fun VibeChatRootApp() {
                                                         Column(
                                                             modifier = Modifier
                                                                 .weight(1f)
-                                                                .height(66.dp)
+                                                                .heightIn(min = 66.dp)
                                                                 .clickable { selectedTab = tab }
+                                                                .padding(horizontal = 2.dp, vertical = 6.dp)
                                                                 .testTag(tab.testTag),
                                                             horizontalAlignment = Alignment.CenterHorizontally,
                                                             verticalArrangement = Arrangement.Center
@@ -605,7 +613,9 @@ fun VibeChatRootApp() {
                                                                 text = tab.label,
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                                color = tint
+                                                                color = tint,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
                                                             )
                                                             Spacer(modifier = Modifier.height(4.dp))
                                                             Box(
@@ -802,7 +812,12 @@ fun VibeChatRootApp() {
                                                     onSyncSupabase = viewModel::syncWithSupabaseCloud,
                                                     onOpenChangeEmail = { overlayRoute = OverlayRoute.CHANGE_EMAIL },
                                                     onOpenChangePassword = { overlayRoute = OverlayRoute.CHANGE_PASSWORD },
-                                                    onSignOut = viewModel::signOut
+                                                    onSignOut = {
+                                                        overlayRoute = OverlayRoute.NONE
+                                                        selectedTab = MainTab.CHATS
+                                                        activeStatusGroup = null
+                                                        viewModel.signOut(context)
+                                                    }
                                                 )
                                             }
                                         }
