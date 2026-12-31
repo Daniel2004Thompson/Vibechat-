@@ -589,12 +589,12 @@ object SupabaseChatService {
                 val hidden = hiddenIds ?: fetchHiddenMessageIds().getOrDefault(emptySet())
                 val encodedRoom = encodeQueryValue(roomId)
                 val (code, body) = execute(
-                    buildRequest("/rest/v1/chat_messages?room_id=eq.$encodedRoom&order=created_at.asc&select=*")
+                    buildRequest("/rest/v1/chat_messages?room_id=eq.$encodedRoom&order=created_at.desc&limit=500&select=*")
                 )
                 if (code !in 200..299) {
                     return@withContext Result.failure(Exception(extractError(code, body, "Failed to load messages")))
                 }
-                Result.success(parseMessagesArray(body, hidden))
+                Result.success(parseMessagesArray(body, hidden).sortedBy { it.createdAtMillis })
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -612,8 +612,71 @@ object SupabaseChatService {
         fetchVisibleRoomsWithMessages(currentUserId, selfLabels).map { it.rooms }
 
     /**
+     * Discovers room IDs the current user belongs to via chat_members.
+     * Supports user_id / member_id column names and RLS-scoped unfiltered fallback.
+     */
+    private fun fetchMyMemberRoomIds(selfIds: Set<String>): Set<String> {
+        val roomIds = linkedSetOf<String>()
+        var anySucceeded = false
+
+        for (uid in selfIds) {
+            val encodedUid = encodeQueryValue(uid)
+            var (code, body) = execute(buildRequest("/rest/v1/chat_members?user_id=eq.$encodedUid&select=*"))
+            if (code == 400 && body.contains("column", ignoreCase = true)) {
+                val alt = execute(buildRequest("/rest/v1/chat_members?member_id=eq.$encodedUid&select=*"))
+                code = alt.first
+                body = alt.second
+            }
+            if (code in 200..299) {
+                anySucceeded = true
+                runCatching {
+                    val arr = JSONArray(body.ifBlank { "[]" })
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                        val memberId = obj.optString("user_id")
+                            .ifBlank { obj.optString("member_id") }
+                            .trim()
+                            .lowercase()
+                        if (memberId.isBlank() || selfIds.contains(memberId)) {
+                            roomIds.add(roomId)
+                        }
+                    }
+                }
+            }
+        }
+
+        // If filtered lookup failed or returned nothing, try RLS-scoped unfiltered chat_members read
+        if (!anySucceeded || roomIds.isEmpty()) {
+            runCatching {
+                val (code, body) = execute(buildRequest("/rest/v1/chat_members?select=*"))
+                if (code in 200..299) {
+                    val arr = JSONArray(body.ifBlank { "[]" })
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                        val memberId = obj.optString("user_id")
+                            .ifBlank { obj.optString("member_id") }
+                            .trim()
+                            .lowercase()
+                        if (selfIds.isEmpty() || memberId.isBlank() || selfIds.contains(memberId)) {
+                            roomIds.add(roomId)
+                        }
+                    }
+                }
+            }
+        }
+
+        return roomIds
+    }
+
+    /**
      * Fetches the user's rooms AND their visible messages in a single pass from Supabase,
      * filters out hidden messages from chat_hidden, and excludes rooms with zero visible messages.
+     *
+     * Queries newest messages first (order=created_at.desc) to avoid PostgREST row-limit truncation
+     * and falls back to per-room chat_messages lookups via chat_members whenever the bulk query
+     * fails, is restricted, or omits a room the user belongs to.
      */
     suspend fun fetchVisibleRoomsWithMessages(
         currentUserId: String,
@@ -624,21 +687,45 @@ object SupabaseChatService {
                 return@withContext Result.failure(Exception("Not signed in"))
             }
             try {
+                val selfIds = collectSelfUserIds(currentUserId)
                 val hiddenIds = fetchHiddenMessageIds().getOrDefault(emptySet())
 
+                val groupedByRoom = linkedMapOf<String, List<ChatMessageRowDto>>()
+                var bulkError: String? = null
+                var bulkSucceeded = false
+
                 val (msgCode, msgBody) = execute(
-                    buildRequest("/rest/v1/chat_messages?select=*&order=created_at.asc")
+                    buildRequest("/rest/v1/chat_messages?select=*&order=created_at.desc&limit=1000")
                 )
-                if (msgCode !in 200..299) {
-                    return@withContext Result.failure(Exception(extractError(msgCode, msgBody, "Failed to load chats")))
-                }
-                val visibleMessages = parseMessagesArray(msgBody, hiddenIds)
-                if (visibleMessages.isEmpty()) {
-                    return@withContext Result.success(VisibleRoomsSyncResult(emptyList(), emptyMap()))
+                if (msgCode in 200..299) {
+                    bulkSucceeded = true
+                    val visibleMessages = parseMessagesArray(msgBody, hiddenIds)
+                    visibleMessages.groupBy { it.roomId }.forEach { (roomId, msgs) ->
+                        groupedByRoom[roomId] = msgs.sortedBy { it.createdAtMillis }
+                    }
+                } else {
+                    bulkError = extractError(msgCode, msgBody, "Failed to load chats")
                 }
 
-                // Group visible messages by room — rooms without visible messages are automatically excluded!
-                val groupedByRoom = visibleMessages.groupBy { it.roomId }
+                // Fallback / supplement: discover all rooms from chat_members and fetch any missing rooms directly
+                val memberRoomIds = runCatching { fetchMyMemberRoomIds(selfIds) }.getOrDefault(emptySet())
+                val missingRoomIds = memberRoomIds.filter { it !in groupedByRoom }
+                var perRoomRecoveredAny = false
+                for (roomId in missingRoomIds) {
+                    val roomMsgs = fetchRoomMessages(roomId, hiddenIds).getOrNull().orEmpty()
+                    if (roomMsgs.isNotEmpty()) {
+                        groupedByRoom[roomId] = roomMsgs.sortedBy { it.createdAtMillis }
+                        perRoomRecoveredAny = true
+                    }
+                }
+
+                if (!bulkSucceeded && !perRoomRecoveredAny && memberRoomIds.isEmpty()) {
+                    return@withContext Result.failure(Exception(bulkError ?: "Failed to load chats"))
+                }
+
+                if (groupedByRoom.isEmpty()) {
+                    return@withContext Result.success(VisibleRoomsSyncResult(emptyList(), emptyMap()))
+                }
 
                 // Optional metadata lookups for rooms & peer members (never listing strangers!)
                 val roomMeta = fetchRoomNames(groupedByRoom.keys)
@@ -646,14 +733,15 @@ object SupabaseChatService {
                 val peerInfoByRoom = peerMeta.profilesByRoom
                 val peerLastReadByRoom = peerMeta.lastReadAtByRoom
 
-                val selfIds = collectSelfUserIds(currentUserId)
                 val normalizedSelfLabels = selfLabels
                     .map { it.trim().removePrefix("@").lowercase() }
                     .filter { it.isNotBlank() }
                     .toSet()
 
                 val summaries = groupedByRoom.mapNotNull { (roomId, msgs) ->
-                    val nonEmpty = msgs.filter { !it.isDeleted || it.body.isNotBlank() }
+                    val nonEmpty = msgs.filter {
+                        it.isDeleted || it.body.isNotBlank() || it.messageType == "VOICE"
+                    }
                     if (nonEmpty.isEmpty()) return@mapNotNull null
 
                     val latest = nonEmpty.maxByOrNull { it.createdAtMillis } ?: return@mapNotNull null
@@ -675,12 +763,18 @@ object SupabaseChatService {
                         peerLabel ?: safeRoomMetaName ?: "Chat"
                     }
                     val unread = nonEmpty.count {
-                        !selfIds.contains(it.senderId.lowercase()) && it.deliveryStatus != "READ" && !it.isDeleted
+                        !selfIds.contains(it.senderId.trim().lowercase()) && it.deliveryStatus != "READ" && !it.isDeleted
                     }
                     val fallbackPeerId = peer?.id
                         ?: nonEmpty.firstOrNull {
                             it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase())
                         }?.senderId
+
+                    val previewText = when {
+                        latest.isDeleted -> "This message was deleted"
+                        latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
+                        else -> latest.body.ifBlank { "Message" }
+                    }
 
                     ChatRoomSummaryDto(
                         roomId = roomId,
@@ -690,11 +784,7 @@ object SupabaseChatService {
                         otherAvatarUrl = peer?.avatarUrl,
                         isGroup = isGroup,
                         lastMessageId = latest.id,
-                        lastMessageBody = when {
-                            latest.isDeleted -> "This message was deleted"
-                            latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
-                            else -> latest.body
-                        },
+                        lastMessageBody = previewText,
                         lastMessageSenderId = latest.senderId,
                         lastMessageCreatedAtMillis = latest.createdAtMillis,
                         lastMessageStatus = latest.deliveryStatus,

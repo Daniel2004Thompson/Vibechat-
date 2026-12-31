@@ -2137,6 +2137,13 @@ class VibeChatRepository(
         selfDisplayName: String = "",
         selfUsername: String = ""
     ): Result<Int> = withContext(Dispatchers.IO) {
+        val jwtSub = com.example.data.remote.SupabaseClientManager.currentAccessToken
+            ?.let { com.example.util.GoogleAuthManager.extractClaimsFromJwt(it)?.userId }
+            ?.takeIf { it.isNotBlank() }
+        val selfIds = buildSet {
+            if (currentUserId.isNotBlank()) add(currentUserId.trim().lowercase())
+            if (jwtSub != null) add(jwtSub.trim().lowercase())
+        }
         val selfLabels = setOf(selfDisplayName, selfUsername)
             .map { it.trim().removePrefix("@").lowercase() }
             .filter { it.isNotBlank() }
@@ -2165,8 +2172,9 @@ class VibeChatRepository(
                 val existingConv = dao.getConversationById(room.roomId)
                 val participantCsv = listOfNotNull(
                     currentUserId.takeIf { it.isNotBlank() },
+                    jwtSub?.takeIf { it.isNotBlank() },
                     room.otherUserId?.takeIf { it.isNotBlank() }
-                ).distinct().joinToString(",")
+                ).distinctBy { it.lowercase() }.joinToString(",")
                 val existingIsSelfNamed = existingConv != null && !room.isGroup &&
                     selfLabels.contains(existingConv.name.trim().removePrefix("@").lowercase())
                 val resolvedName = room.name
@@ -2178,6 +2186,7 @@ class VibeChatRepository(
                     ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
                     ?: room.otherUsername?.takeIf { it.isNotBlank() }
                     ?: "Chat"
+                val safeLastMessageText = room.lastMessageBody.ifBlank { "Message" }
                 dao.upsertConversation(
                     (existingConv ?: ConversationEntity(
                         id = room.roomId,
@@ -2192,7 +2201,7 @@ class VibeChatRepository(
                         avatarColor = if (existingConv == null || existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
                         avatarUri = room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri,
                         participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
-                        lastMessageText = room.lastMessageBody,
+                        lastMessageText = safeLastMessageText,
                         lastMessageTimestamp = room.lastMessageCreatedAtMillis,
                         unreadCount = room.unreadCount
                     )
@@ -2204,14 +2213,14 @@ class VibeChatRepository(
                     val memberLastReadAt = payload.peerLastReadByRoom[room.roomId]
                     val latestPeerMsgAt = if (!room.isGroup) {
                         roomMessages
-                            .filter { it.senderId.isNotBlank() && !it.senderId.equals(currentUserId, ignoreCase = true) }
+                            .filter { it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase()) }
                             .maxOfOrNull { it.createdAtMillis }
                     } else null
                     val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
 
                     val msgById = roomMessages.associateBy { it.id }
                     val entities = roomMessages.map { dto ->
-                        val isMine = dto.senderId.equals(currentUserId, ignoreCase = true)
+                        val isMine = selfIds.contains(dto.senderId.trim().lowercase())
                         val existingMsg = dao.getMessageById(dto.id)
                         val senderProfile = dao.getProfileById(dto.senderId)
                         val replyTarget = dto.replyTo?.let { msgById[it] }
@@ -2234,7 +2243,7 @@ class VibeChatRepository(
                             waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
                             replyToMessageId = dto.replyTo,
                             replyToSenderName = replyLocal?.senderName ?: replyTarget?.let {
-                                if (it.senderId.equals(currentUserId, ignoreCase = true)) "You" else resolvedName
+                                if (selfIds.contains(it.senderId.trim().lowercase())) "You" else resolvedName
                             },
                             replyToPreview = replyTarget?.body ?: replyLocal?.content,
                             deliveryStatus = mergedStatus,
@@ -2243,7 +2252,9 @@ class VibeChatRepository(
                     }
                     dao.upsertMessages(entities)
                     if (effectivePeerReadAt != null) {
-                        dao.markOutgoingMessagesAsReadUpTo(room.roomId, currentUserId, effectivePeerReadAt)
+                        selfIds.forEach { uid ->
+                            dao.markOutgoingMessagesAsReadUpTo(room.roomId, uid, effectivePeerReadAt)
+                        }
                     }
                 }
             }

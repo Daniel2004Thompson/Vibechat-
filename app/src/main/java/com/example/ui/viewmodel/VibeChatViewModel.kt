@@ -187,6 +187,8 @@ class VibeChatViewModel(
     private val hiddenMessageIds = mutableSetOf<String>()
     private var typingIdleJob: Job? = null
     private var sessionInitJob: Job? = null
+    private var chatRefreshJob: Job? = null
+    private var lastChatSyncAttemptMillis: Long = 0L
     private var realtimeEventsJob: Job? = null
     private var callEventsJob: Job? = null
     private var statusEventsJob: Job? = null
@@ -212,7 +214,10 @@ class VibeChatViewModel(
         sessionState
     ) { conversations, query, filter, session ->
         val myCanonical = com.example.data.remote.SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email)
-        val selfTokens = setOf(session.userId, session.email, myCanonical)
+        val jwtSub = session.accessToken
+            ?.let { com.example.util.GoogleAuthManager.extractClaimsFromJwt(it)?.userId }
+            .orEmpty()
+        val selfTokens = setOf(session.userId, session.email, myCanonical, jwtSub)
             .map { it.trim().lowercase() }
             .filter { it.isNotBlank() }
             .toSet()
@@ -357,8 +362,12 @@ class VibeChatViewModel(
                     bio = prefs.bio,
                     avatarColor = prefs.avatarColor
                 )
-                repository.syncWithSupabase(prefs.userId, prefs.email)
                 initializeSupabaseChatSession(prefs.userId, prefs.username, prefs.accessToken, prefs.displayName)
+                launch {
+                    if (SupabaseClientManager.currentAccessToken == prefs.accessToken) {
+                        repository.syncWithSupabase(prefs.userId, prefs.email)
+                    }
+                }
             } else {
                 repository.purgeAllMockData()
             }
@@ -515,12 +524,27 @@ class VibeChatViewModel(
             realtimeClient.connect(userId, localUsername)
 
             // Sync all visible incoming/outgoing chat rooms AND their messages right away on sign-in
-            repository.syncChatRoomsFromSupabase(
+            lastChatSyncAttemptMillis = System.currentTimeMillis()
+            var syncRes = repository.syncChatRoomsFromSupabase(
                 currentUserId = userId,
                 selfDisplayName = effectiveDisplayName,
                 selfUsername = localUsername
             )
+            if (syncRes.isFailure && isSessionStillActive()) {
+                delay(1500L)
+                if (isSessionStillActive()) {
+                    lastChatSyncAttemptMillis = System.currentTimeMillis()
+                    syncRes = repository.syncChatRoomsFromSupabase(
+                        currentUserId = userId,
+                        selfDisplayName = effectiveDisplayName,
+                        selfUsername = localUsername
+                    )
+                }
+            }
             if (!isSessionStillActive()) return@launch
+            syncRes.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Couldn't load your chats. Pull or refresh to retry.")
+            }
 
             // Sync active statuses (RLS enforces 24h expiry, 1-on-1 contacts & bilateral blocks)
             refreshStatuses()
@@ -1450,6 +1474,9 @@ class VibeChatViewModel(
             _statusViewersById.value = emptyMap()
             _isStatusViewersLoading.value = false
             _statusViewersError.value = null
+            sessionInitJob?.cancel()
+            chatRefreshJob?.cancel()
+            lastChatSyncAttemptMillis = 0L
             hiddenMessageIds.clear()
             SupabaseClientManager.currentAccessToken = null
             com.example.data.remote.SupabaseVoiceNoteService.clearCache()
@@ -1465,25 +1492,53 @@ class VibeChatViewModel(
 
     // --- Cloud Sync ---
 
+    fun refreshChatsOnResume() {
+        val session = sessionState.value
+        val token = SupabaseClientManager.currentAccessToken ?: session.accessToken
+        if (!session.isLoggedIn || session.userId.isBlank() || token.isNullOrBlank()) return
+        val now = System.currentTimeMillis()
+        if (now - lastChatSyncAttemptMillis < 5_000L) return
+        if (chatRefreshJob?.isActive == true || sessionInitJob?.isActive == true) return
+        lastChatSyncAttemptMillis = now
+        chatRefreshJob = viewModelScope.launch {
+            SupabaseClientManager.currentAccessToken = token
+            realtimeClient.connect(session.userId, session.username)
+            repository.syncChatRoomsFromSupabase(
+                currentUserId = session.userId,
+                selfDisplayName = session.displayName,
+                selfUsername = session.username
+            )
+        }
+    }
+
     fun syncWithSupabaseCloud() {
         val session = sessionState.value
         val uid = session.userId.ifBlank { "user_default" }
         viewModelScope.launch {
             _isSyncingCloud.value = true
-            val res = repository.syncWithSupabase(uid, session.email)
+            var roomSyncRes: Result<Int>? = null
             if (!SupabaseClientManager.currentAccessToken.isNullOrBlank() && session.userId.isNotBlank()) {
-                repository.syncChatRoomsFromSupabase(
+                lastChatSyncAttemptMillis = System.currentTimeMillis()
+                roomSyncRes = repository.syncChatRoomsFromSupabase(
                     currentUserId = session.userId,
                     selfDisplayName = session.displayName,
                     selfUsername = session.username
                 )
                 refreshStatuses()
             }
+            val res = repository.syncWithSupabase(uid, session.email)
             _isSyncingCloud.value = false
-            res.onSuccess { msg ->
-                showBanner(msg)
-            }.onFailure { err ->
-                showBanner(err.localizedMessage ?: "Configure Backend Proxy or Hardware Vault in Settings first")
+            when {
+                roomSyncRes != null && roomSyncRes.isFailure -> {
+                    val err = roomSyncRes.exceptionOrNull()
+                    showBanner(err?.localizedMessage ?: "Couldn't load your chats. Please try again.")
+                }
+                res.isSuccess -> showBanner(res.getOrThrow())
+                roomSyncRes != null && roomSyncRes.isSuccess -> {
+                    val count = roomSyncRes.getOrDefault(0)
+                    showBanner(if (count == 1) "Synced 1 chat" else "Synced $count chats")
+                }
+                else -> showBanner(res.exceptionOrNull()?.localizedMessage ?: "Configure Backend Proxy or Hardware Vault in Settings first")
             }
         }
     }
