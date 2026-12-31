@@ -99,4 +99,22 @@ class GoogleAccountChooserTest {
         assertEquals("User Name", claims?.displayName)
         assertEquals("https://example.com/a.png", claims?.avatarUrl)
     }
+
+    @Test
+    fun `formatCredentialError returns actionable message for developer error and network failures`() {
+        val devErr = GoogleAuthManager.formatCredentialError(
+            "androidx.credentials.TYPE_GET_CREDENTIAL_EXCEPTION",
+            "[28444] Developer console is not set up correctly."
+        )
+        assertTrue(devErr.contains("SHA-1"))
+
+        val netErr = GoogleAuthManager.formatCredentialError(
+            "androidx.credentials.TYPE_GET_CREDENTIAL_EXCEPTION",
+            "7: Network error occurred"
+        )
+        assertTrue(netErr.contains("Network error"))
+
+        val fallback = GoogleAuthManager.formatCredentialError("other", "")
+        assertTrue(fallback.contains("Google sign-in failed"))
+    }
 }

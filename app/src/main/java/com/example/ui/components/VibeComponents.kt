@@ -134,9 +134,12 @@ fun VibeAvatar(
                 )
             }
 
-            if (!avatarUri.isNullOrBlank()) {
+            val validAvatarUri = avatarUri?.trim()?.takeIf {
+                it.isNotBlank() && !it.equals("null", ignoreCase = true)
+            }
+            if (validAvatarUri != null) {
                 AsyncImage(
-                    model = avatarUri,
+                    model = validAvatarUri,
                     contentDescription = "$name avatar",
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop

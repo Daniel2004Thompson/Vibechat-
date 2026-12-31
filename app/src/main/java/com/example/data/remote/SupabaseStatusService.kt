@@ -303,8 +303,9 @@ object SupabaseStatusService {
         userId: String,
         mediaUriString: String
     ): Result<UploadedStatusMedia> = withContext(Dispatchers.IO) {
-        if (userId.isBlank()) {
-            return@withContext Result.failure(Exception("Please sign in to post media statuses."))
+        val cleanUserId = userId.trim()
+        if (!SupabaseChatService.isUuid(cleanUserId)) {
+            return@withContext Result.failure(Exception("Cannot upload status media: valid user ID is unavailable."))
         }
         if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.failure(Exception("Please sign in to post media statuses."))
@@ -329,7 +330,7 @@ object SupabaseStatusService {
             return@withContext Result.failure(Exception("Selected media file is empty."))
         }
 
-        val objectPath = buildObjectPath(userId, ext)
+        val objectPath = buildObjectPath(cleanUserId, ext)
         val mediaType = if (mime.startsWith("video/")) MEDIA_TYPE_VIDEO else MEDIA_TYPE_IMAGE
 
         try {
@@ -444,6 +445,10 @@ object SupabaseStatusService {
         if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.failure(Exception("Please sign in to post a status."))
         }
+        val cleanUserId = userId.trim()
+        if (!SupabaseChatService.isUuid(cleanUserId)) {
+            return@withContext Result.failure(Exception("Cannot post status: valid user ID is unavailable."))
+        }
         val now = System.currentTimeMillis()
         val expires = now + STATUS_TTL_MILLIS
         val statusId = "status_${UUID.randomUUID()}"
@@ -455,7 +460,7 @@ object SupabaseStatusService {
         try {
             val payload = JSONObject().apply {
                 put("id", statusId)
-                put("user_id", userId)
+                put("user_id", cleanUserId)
                 put("user_name", userName)
                 put("user_handle", cleanHandle)
                 put("user_avatar_color", userAvatarColor)
@@ -506,7 +511,7 @@ object SupabaseStatusService {
                 Result.success(
                     parsed ?: StatusRowDto(
                         id = statusId,
-                        userId = userId,
+                        userId = cleanUserId,
                         userName = userName,
                         userHandle = cleanHandle,
                         userAvatarColor = userAvatarColor,
@@ -609,13 +614,13 @@ object SupabaseStatusService {
         viewerName: String,
         viewerHandle: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (statusId.isBlank() || viewerId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+        if (statusId.isBlank() || !SupabaseChatService.isUuid(viewerId) || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.success(Unit)
         }
         try {
             val payload = JSONObject().apply {
                 put("status_id", statusId)
-                put("viewer_id", viewerId)
+                put("viewer_id", viewerId.trim())
                 put("viewer_name", viewerName.ifBlank { "VibeChat User" })
                 put("viewer_handle", viewerHandle.removePrefix("@"))
             }.toString()
@@ -685,8 +690,9 @@ object SupabaseStatusService {
         emoji: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanEmoji = emoji.trim()
-        if (statusId.isBlank() || userId.isBlank() || cleanEmoji.isBlank()) {
-            return@withContext Result.failure(Exception("Reaction details are missing."))
+        val cleanUserId = userId.trim()
+        if (statusId.isBlank() || !SupabaseChatService.isUuid(cleanUserId) || cleanEmoji.isBlank()) {
+            return@withContext Result.failure(Exception("Cannot save reaction: valid user ID is unavailable."))
         }
         if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.failure(Exception("Please sign in to react to statuses."))
@@ -694,7 +700,7 @@ object SupabaseStatusService {
         try {
             val payload = JSONObject().apply {
                 put("status_id", statusId)
-                put("user_id", userId)
+                put("user_id", cleanUserId)
                 put("emoji", cleanEmoji)
             }.toString()
 

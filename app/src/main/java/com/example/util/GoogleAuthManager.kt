@@ -2,6 +2,7 @@ package com.example.util
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Base64
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
@@ -15,6 +16,8 @@ import com.example.BuildConfig
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -99,11 +102,43 @@ object GoogleAuthManager {
         }
     }
 
+    internal fun findActivity(context: Context): Activity? {
+        var current: Context? = context
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
+    }
+
     internal fun hasValidWebClientId(clientId: String): Boolean {
         val trimmed = clientId.trim()
         if (!trimmed.endsWith(".apps.googleusercontent.com")) return false
         val prefix = trimmed.substringBefore("-")
         return prefix.isNotEmpty() && prefix.all { it.isDigit() }
+    }
+
+    internal fun formatCredentialError(type: String?, rawMessage: String?): String {
+        val clean = rawMessage?.trim().orEmpty()
+        val combined = "${type.orEmpty()} $clean"
+        return when {
+            combined.contains("28444") ||
+                combined.contains("Developer console", ignoreCase = true) ||
+                combined.contains("DEVELOPER_ERROR", ignoreCase = true) ||
+                combined.contains("10:", ignoreCase = true) -> {
+                "Google Sign-In is misconfigured for this build's SHA-1 fingerprint. Add the Android OAuth client ID with this app's package name and SHA-1 in Google Cloud Console."
+            }
+            combined.contains("16:", ignoreCase = true) ||
+                combined.contains("Cannot find a matching credential", ignoreCase = true) -> {
+                "No matching Google credential was found on this device. Please try again."
+            }
+            combined.contains("network", ignoreCase = true) ||
+                combined.contains("7:", ignoreCase = true) -> {
+                "Network error during Google Sign-In. Check your internet connection and try again."
+            }
+            clean.isNotBlank() -> clean
+            else -> "Google sign-in failed. Please try again."
+        }
     }
 
     fun resolveWebClientId(context: Context): String {
@@ -128,21 +163,21 @@ object GoogleAuthManager {
     /**
      * Opens Google's native account chooser directly via Android Credential Manager
      * (`GetSignInWithGoogleOption`) using the configured Google Web Client ID as `serverClientId`
-     * and a SHA-256 hashed nonce. Never falls back to an intermediate screen, AccountManager,
-     * or a browser redirect.
+     * and a SHA-256 hashed nonce. Runs `getCredential` on the Main dispatcher as required by
+     * Credential Manager for Activity-backed prompts.
      */
     fun launchGoogleSignIn(
         context: Context,
         scope: CoroutineScope,
         onResult: (GoogleSignInResult) -> Unit
     ) {
-        val activity = context as? Activity
-        if (activity == null) {
+        val activity = findActivity(context)
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
             onResult(GoogleSignInResult.Error("Unable to open Google sign-in right now. Please reopen the app and try again."))
             return
         }
 
-        val serverClientId = resolveWebClientId(context)
+        val serverClientId = resolveWebClientId(activity)
         if (!hasValidWebClientId(serverClientId)) {
             onResult(
                 GoogleSignInResult.Error(
@@ -161,46 +196,57 @@ object GoogleAuthManager {
             .addCredentialOption(signInOption)
             .build()
 
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             val result = try {
-                val response = withContext(Dispatchers.IO) {
-                    credentialManager.getCredential(activity, request)
-                }
+                // Must run on Main dispatcher so Credential Manager can attach to the Activity window
+                val response = credentialManager.getCredential(
+                    context = activity,
+                    request = request
+                )
                 val credential = response.credential
                 if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                     val googleId = GoogleIdTokenCredential.createFrom(credential.data)
                     val token = googleId.idToken
-                    val email = googleId.id
-                    val displayName = googleId.displayName ?: googleId.givenName ?: email.substringBefore("@")
-                    val avatarUrl = googleId.profilePictureUri?.toString()
-                    GoogleSignInResult.Success(
-                        idToken = token,
-                        rawNonce = noncePair.rawNonce,
-                        email = email,
-                        displayName = displayName,
-                        avatarUrl = avatarUrl
-                    )
+                    if (token.isBlank()) {
+                        GoogleSignInResult.Error("Google did not return an ID token. Please try again.")
+                    } else {
+                        val email = googleId.id
+                        val displayName = googleId.displayName ?: googleId.givenName ?: email.substringBefore("@")
+                        val avatarUrl = googleId.profilePictureUri?.toString()
+                        GoogleSignInResult.Success(
+                            idToken = token,
+                            rawNonce = noncePair.rawNonce,
+                            email = email,
+                            displayName = displayName,
+                            avatarUrl = avatarUrl
+                        )
+                    }
                 } else {
                     GoogleSignInResult.Error("Google sign-in returned an unsupported credential type.")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: GetCredentialCancellationException) {
                 GoogleSignInResult.Cancelled
             } catch (_: NoCredentialException) {
                 GoogleSignInResult.Error("No Google account is available on this device. Add one in Settings and try again.")
+            } catch (e: GoogleIdTokenParsingException) {
+                Log.w(TAG, "Invalid Google ID token response: ${e.message}")
+                GoogleSignInResult.Error("Could not read the selected Google account token. Please try again.")
             } catch (e: GetCredentialException) {
-                val message = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
-                    ?: e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Google sign-in failed. Please try again."
-                Log.w(TAG, "CredentialManager sign-in failed: ${e.type}")
+                val rawMessage = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                    ?: e.localizedMessage
+                val message = formatCredentialError(e.type, rawMessage)
+                Log.w(TAG, "CredentialManager sign-in failed: type=${e.type}, msg=${rawMessage.orEmpty()}")
                 GoogleSignInResult.Error(message)
             } catch (e: Exception) {
                 val message = e.localizedMessage?.takeIf { it.isNotBlank() }
                     ?: "Google sign-in failed. Please try again."
-                Log.w(TAG, "Unexpected Google sign-in error")
+                Log.w(TAG, "Unexpected Google sign-in error: ${e.javaClass.simpleName}: ${e.message}")
                 GoogleSignInResult.Error(message)
             }
 
-            withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main.immediate) {
                 onResult(result)
             }
         }
@@ -211,12 +257,12 @@ object GoogleAuthManager {
         scope: CoroutineScope,
         onComplete: () -> Unit = {}
     ) {
-        val credentialManager = CredentialManager.create(context)
+        val credentialManager = CredentialManager.create(context.applicationContext)
         scope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    credentialManager.clearCredentialState(ClearCredentialStateRequest())
-                }
+                credentialManager.clearCredentialState(ClearCredentialStateRequest())
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to clear credential state: ${e.message}")
             } finally {

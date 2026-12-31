@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 object SupabaseVoiceNoteService {
 
     const val VOICE_NOTES_BUCKET = "voice-notes"
-    const val MAX_VOICE_NOTE_BYTES = 10 * 1024 * 1024 // 10 MB
+    const val MAX_VOICE_NOTE_BYTES = 40 * 1024 * 1024 // 40 MB
     const val SIGNED_URL_EXPIRES_SEC = 3600 // 1 hour
 
     private data class CachedSignedUrl(val url: String, val expiresAtMillis: Long)
@@ -109,9 +109,6 @@ object SupabaseVoiceNoteService {
         userId: String,
         audioFile: File
     ): Result<String> = withContext(Dispatchers.IO) {
-        if (roomId.isBlank() || userId.isBlank()) {
-            return@withContext Result.failure(Exception("Missing chat or user ID."))
-        }
         if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.failure(Exception("Please sign in to send voice notes."))
         }
@@ -119,7 +116,10 @@ object SupabaseVoiceNoteService {
             return@withContext Result.failure(Exception("Recorded audio file is missing or empty."))
         }
         if (audioFile.length() > MAX_VOICE_NOTE_BYTES) {
-            return@withContext Result.failure(Exception("Voice note must be under 10 MB."))
+            return@withContext Result.failure(Exception("Voice note must be under 40 MB."))
+        }
+        if (!SupabaseChatService.isUuid(roomId) || !SupabaseChatService.isUuid(userId)) {
+            return@withContext Result.failure(Exception("Cannot upload voice note: valid chat or user ID is missing."))
         }
 
         val ext = audioFile.extension.ifBlank { "m4a" }

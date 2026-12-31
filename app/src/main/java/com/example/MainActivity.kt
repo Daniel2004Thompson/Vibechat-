@@ -147,6 +147,7 @@ fun VibeChatRootApp() {
     val session by viewModel.sessionState.collectAsStateWithLifecycle()
     val vaultConfig by viewModel.vaultConfig.collectAsStateWithLifecycle()
     val conversations by viewModel.filteredConversations.collectAsStateWithLifecycle()
+    val totalUnreadChats by viewModel.totalUnreadCount.collectAsStateWithLifecycle()
     val allContacts by viewModel.allContacts.collectAsStateWithLifecycle()
     val filteredContacts by viewModel.filteredContacts.collectAsStateWithLifecycle()
     val groupedStatuses by viewModel.groupedStatuses.collectAsStateWithLifecycle()
@@ -171,6 +172,8 @@ fun VibeChatRootApp() {
     val activeMessages by viewModel.activeConversationMessages.collectAsStateWithLifecycle()
     val replyingToMessage by viewModel.replyingToMessage.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerNotification.collectAsStateWithLifecycle()
+    val uploadingMediaItems by viewModel.uploadingMediaItems.collectAsStateWithLifecycle()
+    val failedMediaSends by viewModel.failedMediaSends.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val isSyncingCloud by viewModel.isSyncingCloud.collectAsStateWithLifecycle()
     val isStatusLoading by viewModel.isStatusLoading.collectAsStateWithLifecycle()
@@ -200,7 +203,6 @@ fun VibeChatRootApp() {
     var activeStatusGroup by remember { mutableStateOf<GroupedStatusUser?>(null) }
     var showSplashScreen by rememberSaveable { mutableStateOf(true) }
 
-    val totalUnreadChats = conversations.sumOf { it.unreadCount }
     val unviewedStatusCount = groupedStatuses.count { it.hasUnviewed }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -332,7 +334,11 @@ fun VibeChatRootApp() {
                                 }
                             }
                         }
-                        val resolvedPeerId = otherContact?.id ?: otherId
+                        val resolvedPeerId = when {
+                            otherContact != null && com.example.data.remote.SupabaseChatService.isUuid(otherContact.id) -> otherContact.id
+                            com.example.data.remote.SupabaseChatService.isUuid(otherId) -> otherId
+                            else -> otherContact?.id ?: otherId
+                        }
                         val isContactBlocked = otherContact?.isBlocked == true ||
                             (resolvedPeerId != null && blockedUserIds.contains(resolvedPeerId)) ||
                             (otherId != null && blockedUserIds.contains(otherId))
@@ -359,10 +365,12 @@ fun VibeChatRootApp() {
                             isPeerOnline = isPeerOnline,
                             isPeerTyping = isPeerTyping,
                             editedMessageIds = editedMessageIds,
+                            uploadingMediaItems = uploadingMediaItems.filter { it.roomId == roomId },
+                            failedMediaSends = failedMediaSends.filter { it.roomId == roomId },
                             onToggleBlockContact = {
-                                val targetId = resolvedPeerId
-                                if (targetId != null) {
-                                    viewModel.toggleBlockContact(targetId)
+                                val targetId = resolvedPeerId.orEmpty()
+                                if (targetId.isNotBlank() || !roomId.isNullOrBlank()) {
+                                    viewModel.toggleBlockContact(targetId, roomId = roomId)
                                 }
                             },
                             onBack = {
@@ -375,6 +383,17 @@ fun VibeChatRootApp() {
                             onSendText = { text, type, uri ->
                                 viewModel.sendTextMessage(text, type, uri)
                             },
+                            onSendMedia = { path, mime, name, caption, type ->
+                                viewModel.sendMediaMessage(
+                                    localFilePath = path,
+                                    mimeType = mime,
+                                    displayName = name,
+                                    caption = caption,
+                                    messageType = type
+                                )
+                            },
+                            onRetryMediaUpload = viewModel::retryMediaUpload,
+                            onDismissFailedMediaUpload = viewModel::dismissFailedMediaUpload,
                             onSendVoice = { path, dur, wave ->
                                 viewModel.sendVoiceMessage(path, dur, wave)
                             },
@@ -462,9 +481,10 @@ fun VibeChatRootApp() {
                             currentUserId = session.userId,
                             isContactBlocked = isContactBlocked,
                             onToggleBlockContact = {
-                                val targetId = otherContact?.id ?: activeConversation?.participantIds()?.firstOrNull { it != session.userId }
-                                if (targetId != null) {
-                                    viewModel.toggleBlockContact(targetId)
+                                val targetId = otherContact?.id ?: activeConversation?.participantIds()?.firstOrNull { it != session.userId }.orEmpty()
+                                val activeRoomId = activeConversation?.id
+                                if (targetId.isNotBlank() || !activeRoomId.isNullOrBlank()) {
+                                    viewModel.toggleBlockContact(targetId, roomId = activeRoomId)
                                 }
                             },
                             onBack = { overlayRoute = OverlayRoute.CHAT_DETAIL },
@@ -751,7 +771,8 @@ fun VibeChatRootApp() {
                                                     onDeleteConversation = viewModel::deleteConversation,
                                                     onSupabaseBadgeClick = {
                                                         selectedTab = MainTab.SETTINGS
-                                                    }
+                                                    },
+                                                    totalUnreadCount = totalUnreadChats
                                                 )
                                             }
 

@@ -340,7 +340,7 @@ fun SettingsTabScreen(
                         SettingsActionRow(
                             icon = Icons.Default.VerifiedUser,
                             title = "Two-Step Verification",
-                            subtitle = null,
+                            subtitle = "Coming soon",
                             navyText = navyText,
                             subText = subText,
                             onClick = { showTwoStepDialog = true }
@@ -915,11 +915,11 @@ fun SettingsTabScreen(
     if (showTwoStepDialog) {
         AlertDialog(
             onDismissRequest = { showTwoStepDialog = false },
-            title = { Text("Two-Step Verification") },
+            title = { Text("Two-Step Verification (Coming soon)") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Email verification codes protect your VibeChat sign-ins and email changes.",
+                        text = "Dedicated two-step verification (TOTP/PIN) is coming soon. Today, email verification codes protect sign-ins and email changes.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(

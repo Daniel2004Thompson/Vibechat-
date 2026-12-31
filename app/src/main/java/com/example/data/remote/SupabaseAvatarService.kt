@@ -15,7 +15,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Connects existing VibeChat profile picture buttons to Supabase Storage ("avatars" bucket)
- * and the public.profiles.avatar_url column using the app's existing Supabase client & Auth JWT.
+ * and the public.users.avatar_url column using the app's existing Supabase client & Auth JWT.
+ * A database trigger copies users.avatar_url to chat_profiles.avatar_url.
  */
 object SupabaseAvatarService {
 
@@ -155,7 +156,7 @@ object SupabaseAvatarService {
     }
 
     /**
-     * Loads avatar_url from public.profiles for the given userId.
+     * Loads avatar_url from public.users for the given userId.
      * Ignores any legacy local-only URIs (file:// / content://).
      */
     suspend fun fetchAvatarUrl(userId: String): Result<String?> = withContext(Dispatchers.IO) {
@@ -166,11 +167,11 @@ object SupabaseAvatarService {
         try {
             val encodedId = encodeQueryValue(userId)
             var (code, body) = execute(
-                buildRestRequest("/rest/v1/profiles?id=eq.$encodedId&select=avatar_url&limit=1")
+                buildRestRequest("/rest/v1/users?id=eq.$encodedId&select=avatar_url&limit=1")
             )
             if (code == 400 && body.contains("column", ignoreCase = true)) {
                 val alt = execute(
-                    buildRestRequest("/rest/v1/profiles?user_id=eq.$encodedId&select=avatar_url&limit=1")
+                    buildRestRequest("/rest/v1/users?user_id=eq.$encodedId&select=avatar_url&limit=1")
                 )
                 code = alt.first
                 body = alt.second
@@ -196,7 +197,7 @@ object SupabaseAvatarService {
 
     /**
      * Uploads JPEG bytes (under 5 MB) to the public "avatars" Storage bucket
-     * and saves its public URL to profiles.avatar_url, then re-loads avatar_url from the DB.
+     * and saves its public URL to users.avatar_url, then re-loads avatar_url from the DB.
      */
     suspend fun setAvatar(userId: String, jpegBytes: ByteArray): Result<String> = withContext(Dispatchers.IO) {
         if (userId.isBlank()) return@withContext Result.failure(Exception("Missing user ID"))
@@ -232,22 +233,29 @@ object SupabaseAvatarService {
             // 2. Build cache-busted public URL
             val publicUrl = buildPublicAvatarUrl(objectPath)
 
-            // 3. Persist URL to profiles.avatar_url
-            val saveRes = writeProfileAvatarUrl(userId, publicUrl)
+            // 3. Persist URL to users.avatar_url
+            val saveRes = writeUserAvatarUrl(userId, publicUrl)
             if (saveRes.isFailure) {
                 return@withContext Result.failure(saveRes.exceptionOrNull() ?: Exception("Could not save photo URL"))
             }
 
-            // 4. Reload avatar_url from the database after change
-            val reloaded = fetchAvatarUrl(userId).getOrNull()
-            Result.success(reloaded ?: publicUrl)
+            // 4. Reload avatar_url from users after change
+            val reloadRes = fetchAvatarUrl(userId)
+            if (reloadRes.isSuccess) {
+                val persisted = reloadRes.getOrNull()
+                if (persisted.isNullOrBlank()) {
+                    return@withContext Result.failure(Exception("Could not save profile photo URL to your account."))
+                }
+                return@withContext Result.success(persisted)
+            }
+            Result.success(publicUrl)
         } catch (e: Exception) {
             Result.failure(Exception(e.localizedMessage ?: "Failed to upload profile photo"))
         }
     }
 
     /**
-     * Deletes the user's photo from the "avatars" Storage bucket and sets profiles.avatar_url = null,
+     * Deletes the user's photo from the "avatars" Storage bucket and sets users.avatar_url = null,
      * then re-loads avatar_url from the database.
      */
     suspend fun removeAvatar(userId: String, currentAvatarUrl: String? = null): Result<String?> =
@@ -279,18 +287,22 @@ object SupabaseAvatarService {
                     }
                 }
 
-                // 2. Clear profiles.avatar_url in database
-                val clearRes = writeProfileAvatarUrl(userId, null)
+                // 2. Clear users.avatar_url in database
+                val clearRes = writeUserAvatarUrl(userId, null)
                 if (clearRes.isFailure) {
                     return@withContext Result.failure(
                         clearRes.exceptionOrNull() ?: Exception("Could not clear profile photo in database")
                     )
                 }
 
-                // 3. Reload avatar_url from database after change
+                // 3. Reload avatar_url from users after change
                 val reloaded = fetchAvatarUrl(userId)
                 if (reloaded.isSuccess) {
-                    Result.success(reloaded.getOrNull())
+                    val persisted = reloaded.getOrNull()
+                    if (!persisted.isNullOrBlank()) {
+                        return@withContext Result.failure(Exception("Could not remove profile photo from your account."))
+                    }
+                    Result.success(null)
                 } else {
                     Result.success(null)
                 }
@@ -299,7 +311,7 @@ object SupabaseAvatarService {
             }
         }
 
-    private fun writeProfileAvatarUrl(userId: String, avatarUrl: String?): Result<Unit> {
+    private fun writeUserAvatarUrl(userId: String, avatarUrl: String?): Result<Unit> {
         val encodedId = encodeQueryValue(userId)
         val patchBody = JSONObject().apply {
             if (avatarUrl == null) {
@@ -312,7 +324,7 @@ object SupabaseAvatarService {
         var idColumn = "id"
         var (code, body) = execute(
             buildRestRequest(
-                pathAndQuery = "/rest/v1/profiles?id=eq.$encodedId",
+                pathAndQuery = "/rest/v1/users?id=eq.$encodedId",
                 method = "PATCH",
                 jsonBody = patchBody,
                 preferHeader = "return=representation"
@@ -322,7 +334,7 @@ object SupabaseAvatarService {
             idColumn = "user_id"
             val alt = execute(
                 buildRestRequest(
-                    pathAndQuery = "/rest/v1/profiles?user_id=eq.$encodedId",
+                    pathAndQuery = "/rest/v1/users?user_id=eq.$encodedId",
                     method = "PATCH",
                     jsonBody = patchBody,
                     preferHeader = "return=representation"
@@ -332,10 +344,10 @@ object SupabaseAvatarService {
             body = alt.second
         }
         if (code !in 200..299) {
-            return Result.failure(Exception(extractError(code, body, "Could not update profiles.avatar_url")))
+            return Result.failure(Exception(extractError(code, body, "Could not update users.avatar_url")))
         }
 
-        // If no row existed in profiles yet, upsert one with avatar_url
+        // If no row existed in users yet, upsert one with avatar_url
         val updatedArr = try {
             JSONArray(body.ifBlank { "[]" })
         } catch (_: Exception) {
@@ -352,7 +364,7 @@ object SupabaseAvatarService {
             }.toString()
             val (uCode, uBody) = execute(
                 buildRestRequest(
-                    pathAndQuery = "/rest/v1/profiles",
+                    pathAndQuery = "/rest/v1/users",
                     method = "POST",
                     jsonBody = upsertBody,
                     preferHeader = "resolution=merge-duplicates,return=representation"

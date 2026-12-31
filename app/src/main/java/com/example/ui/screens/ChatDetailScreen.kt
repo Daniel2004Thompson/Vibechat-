@@ -62,6 +62,9 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import com.example.util.FileUtils
+import com.example.data.remote.SupabaseChatMediaService
+import com.example.ui.viewmodel.FailedMediaSend
+import com.example.ui.viewmodel.UploadingMediaItem
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.filled.Mic
@@ -140,6 +143,8 @@ import com.example.ui.components.LiveRecordingWaveform
 import com.example.ui.components.VibeAvatar
 import com.example.ui.components.VibeChatThreadBackground
 import com.example.ui.components.VoiceWaveformPlayer
+import com.example.ui.components.ChatMediaImage
+import com.example.ui.components.ChatMediaFileCard
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.VibeBlue
 import com.example.ui.theme.VibeNavy
@@ -166,10 +171,15 @@ fun ChatDetailScreen(
     isPeerOnline: Boolean = false,
     isPeerTyping: Boolean = false,
     editedMessageIds: Set<String> = emptySet(),
+    uploadingMediaItems: List<UploadingMediaItem> = emptyList(),
+    failedMediaSends: List<FailedMediaSend> = emptyList(),
     onToggleBlockContact: () -> Unit = {},
     onBack: () -> Unit,
     onOpenInfo: () -> Unit,
     onSendText: (String, String, String?) -> Unit,
+    onSendMedia: (localFilePath: String, mimeType: String, displayName: String, caption: String, messageType: String) -> Unit = { _, _, _, _, _ -> },
+    onRetryMediaUpload: (String) -> Unit = {},
+    onDismissFailedMediaUpload: (String) -> Unit = {},
     onSendVoice: (String?, Int, String) -> Unit,
     onSelectReply: (MessageEntity?) -> Unit,
     onToggleReaction: (String, String) -> Unit,
@@ -294,12 +304,26 @@ fun ChatDetailScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            onSendText(
-                messageInput.ifBlank { "Shared a photo 📸" },
-                "IMAGE",
-                uri.toString()
-            )
-            messageInput = ""
+            val captionSnapshot = messageInput
+            coroutineScope.launch {
+                val savedRes = FileUtils.savePickedFileLocally(context, uri)
+                savedRes.onSuccess { metadata ->
+                    onSendMedia(
+                        metadata.localFilePath,
+                        metadata.mimeType,
+                        metadata.displayName,
+                        captionSnapshot,
+                        "IMAGE"
+                    )
+                    messageInput = ""
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.localizedMessage ?: "Could not read selected photo",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
     }
 
@@ -308,12 +332,22 @@ fun ChatDetailScreen(
     ) { uri ->
         if (uri != null) {
             coroutineScope.launch {
-                val metadata = FileUtils.savePickedFileLocally(context, uri)
-                onSendText(
-                    metadata.displayName,
-                    "FILE",
-                    metadata.localFilePath
-                )
+                val savedRes = FileUtils.savePickedFileLocally(context, uri)
+                savedRes.onSuccess { metadata ->
+                    onSendMedia(
+                        metadata.localFilePath,
+                        metadata.mimeType,
+                        metadata.displayName,
+                        metadata.displayName,
+                        "FILE"
+                    )
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.localizedMessage ?: "Could not read selected file",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -1040,6 +1074,105 @@ fun ChatDetailScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+
+                if (uploadingMediaItems.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        uploadingMediaItems.forEach { item ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "Uploading ${if (item.messageType == "IMAGE") "photo" else item.displayName}…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (failedMediaSends.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        failedMediaSends.forEach { failed ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("failed_media_upload_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (failed.messageType == "IMAGE") "Photo failed to send" else "${failed.displayName} failed to send",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = failed.errorMessage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onRetryMediaUpload(failed.id) },
+                                        modifier = Modifier.testTag("retry_media_upload_button")
+                                    ) {
+                                        Text(
+                                            text = "Retry",
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDismissFailedMediaUpload(failed.id) },
+                                        modifier = Modifier.testTag("dismiss_media_upload_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Dismiss failed upload",
+                                            tint = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2025,65 +2158,22 @@ private fun MessageBubbleItem(
 
                     // Image Attachment
                     if (message.messageType == "IMAGE" && !message.mediaUri.isNullOrBlank()) {
-                        AsyncImage(
-                            model = message.mediaUri,
-                            contentDescription = "Attached image",
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(imageHeight)
-                                .clip(RoundedCornerShape(14.dp)),
-                            contentScale = ContentScale.Crop
+                        ChatMediaImage(
+                            mediaUri = message.mediaUri,
+                            imageHeight = imageHeight,
+                            bubbleTextColor = bubbleTextColor
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                     }
 
                 // File Attachment Card
                 if (message.messageType == "FILE") {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (!isDark) Color(0xFFEDF5FF) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                        border = if (!isDark) BorderStroke(1.dp, Color(0xFFD0E3FC)) else null,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                FileUtils.openFile(context, message.mediaUri ?: "")
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(VibeBlue.copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.InsertDriveFile,
-                                    contentDescription = "Document",
-                                    tint = VibeBlue
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = message.content.ifBlank { "Attached File" },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = bubbleTextColor,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "Tap to open document 📄",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = bubbleTextColor.copy(alpha = 0.7f)
-                                )
-                            }
-                        }
-                    }
+                    ChatMediaFileCard(
+                        mediaUri = message.mediaUri.orEmpty(),
+                        displayName = message.content.ifBlank { "Attached File" },
+                        bubbleTextColor = bubbleTextColor,
+                        isDark = isDark
+                    )
                     Spacer(modifier = Modifier.height(6.dp))
                 }
 

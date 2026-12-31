@@ -103,11 +103,12 @@ fun ChatsTabScreen(
     onTogglePin: (String) -> Unit,
     onToggleMute: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
-    onSupabaseBadgeClick: () -> Unit
+    onSupabaseBadgeClick: () -> Unit,
+    totalUnreadCount: Int? = null
 ) {
     var actionDialogTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val totalUnread = remember(conversations) { conversations.sumOf { it.unreadCount } }
+    val totalUnread = totalUnreadCount ?: remember(conversations) { conversations.sumOf { it.unreadCount } }
     val selfTokens = remember(currentUserId, currentEmail, currentCanonicalId) {
         setOf(currentUserId, currentEmail, currentCanonicalId)
             .map { it.trim().lowercase() }

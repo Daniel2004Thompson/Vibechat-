@@ -15,11 +15,14 @@ import java.util.Locale
 
 object FileUtils {
 
+    const val MAX_MEDIA_BYTES = 40L * 1024L * 1024L // 40 MB
+
     data class FileMetadata(
         val displayName: String,
         val sizeBytes: Long,
         val formattedSize: String,
         val extension: String,
+        val mimeType: String,
         val localFilePath: String
     )
 
@@ -34,10 +37,14 @@ object FileUtils {
 
     suspend fun savePickedFileLocally(
         context: Context,
-        sourceUri: Uri
-    ): FileMetadata = withContext(Dispatchers.IO) {
+        sourceUri: Uri,
+        maxBytes: Long = MAX_MEDIA_BYTES
+    ): Result<FileMetadata> = withContext(Dispatchers.IO) {
         var fileName = "attachment_${System.currentTimeMillis()}"
         var fileSize = 0L
+
+        val resolvedMime = runCatching { context.contentResolver.getType(sourceUri) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
 
         try {
             context.contentResolver.query(sourceUri, null, null, null, null)?.use { cursor ->
@@ -45,9 +52,9 @@ object FileUtils {
                 val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (cursor.moveToFirst()) {
                     if (nameIndex != -1) {
-                        fileName = cursor.getString(nameIndex) ?: fileName
+                        fileName = cursor.getString(nameIndex)?.takeIf { it.isNotBlank() } ?: fileName
                     }
-                    if (sizeIndex != -1) {
+                    if (sizeIndex != -1 && !cursor.isNull(sizeIndex)) {
                         fileSize = cursor.getLong(sizeIndex)
                     }
                 }
@@ -55,33 +62,65 @@ object FileUtils {
         } catch (_: Exception) {
         }
 
+        if (fileSize > maxBytes) {
+            return@withContext Result.failure(Exception("File must be 40 MB or smaller."))
+        }
+
+        val mimeExt = resolvedMime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+            ?.lowercase()
+        val existingExt = fileName.substringAfterLast(".", "").lowercase()
+        val extension = existingExt.ifBlank { mimeExt.orEmpty() }
+        val finalName = if (existingExt.isBlank() && !mimeExt.isNullOrBlank()) {
+            "$fileName.$mimeExt"
+        } else {
+            fileName
+        }
+        val finalMime = resolvedMime
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            ?: "application/octet-stream"
+
         val chatFilesDir = File(context.filesDir, "chat_files").apply { mkdirs() }
-        // Sanitize file name for file system safety
-        val safeName = fileName.replace("[\\\\/:*?\"<>|]".toRegex(), "_")
+        val safeName = finalName.replace("[\\\\/:*?\"<>|]".toRegex(), "_")
         val destFile = File(chatFilesDir, "${System.currentTimeMillis()}_$safeName")
 
         try {
-            val inputStream: InputStream? = context.contentResolver.openInputStream(sourceUri)
-            if (inputStream != null) {
+            val inputStream: InputStream = context.contentResolver.openInputStream(sourceUri)
+                ?: return@withContext Result.failure(Exception("Could not open the selected file."))
+            var copied = 0L
+            inputStream.use { input ->
                 FileOutputStream(destFile).use { output ->
-                    inputStream.copyTo(output)
-                }
-                inputStream.close()
-                if (fileSize <= 0) {
-                    fileSize = destFile.length()
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        copied += read
+                        if (copied > maxBytes) {
+                            destFile.delete()
+                            return@withContext Result.failure(Exception("File must be 40 MB or smaller."))
+                        }
+                        output.write(buffer, 0, read)
+                    }
                 }
             }
-        } catch (_: Exception) {
+            if (copied <= 0L) {
+                destFile.delete()
+                return@withContext Result.failure(Exception("Selected file is empty."))
+            }
+            fileSize = copied
+        } catch (e: Exception) {
+            destFile.delete()
+            return@withContext Result.failure(Exception(e.localizedMessage ?: "Failed to read the selected file."))
         }
 
-        val extension = fileName.substringAfterLast(".", "").lowercase()
-
-        FileMetadata(
-            displayName = fileName,
-            sizeBytes = fileSize,
-            formattedSize = formatFileSize(fileSize),
-            extension = extension,
-            localFilePath = destFile.absolutePath
+        Result.success(
+            FileMetadata(
+                displayName = finalName,
+                sizeBytes = fileSize,
+                formattedSize = formatFileSize(fileSize),
+                extension = extension,
+                mimeType = finalMime,
+                localFilePath = destFile.absolutePath
+            )
         )
     }
 

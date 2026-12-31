@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class AuthResultData(
     val userId: String,
@@ -45,8 +46,10 @@ data class AuthResultData(
 class VibeChatRepository(
     private val dao: VibeChatDao
 ) {
+    private val latestSelfLastReadByRoom = ConcurrentHashMap<String, Long>()
     val conversationsFlow: Flow<List<ConversationEntity>> = dao.observeConversations()
-    val contactsFlow: Flow<List<UserProfileEntity>> = dao.observeAllProfiles().map { list ->
+    val allProfilesFlow: Flow<List<UserProfileEntity>> = dao.observeAllProfiles()
+    val contactsFlow: Flow<List<UserProfileEntity>> = allProfilesFlow.map { list ->
         list.filter { it.isSavedContact }
     }
     val starredMessagesFlow: Flow<List<MessageEntity>> = dao.observeStarredMessages()
@@ -195,26 +198,22 @@ class VibeChatRepository(
         if (localMatch != null && localMatch.email.isNotBlank()) {
             return localMatch.email.lowercase() to localMatch
         }
-        // If user entered a username (no '@' or starts with '@'), try resolving from cloud profiles table
+        // If user entered a username (no '@' or starts with '@'), try resolving from cloud users table
         val looksLikeEmail = raw.contains("@") && !raw.startsWith("@") && raw.substringAfter("@").contains(".")
         if (!looksLikeEmail) {
             val api = SupabaseClientManager.api
             if (api != null) {
                 try {
-                    val resp = api.getProfileByUsername("eq.$cleanHandle")
+                    val resp = api.getUserTableByUsername("eq.$cleanHandle")
                     val dto = resp.body()?.firstOrNull()
                     if (dto != null && dto.email.isNotBlank()) {
                         return dto.email.lowercase() to UserProfileEntity(
                             id = dto.id,
                             email = dto.email,
-                            username = dto.username,
-                            displayName = dto.displayName,
-                            bio = dto.bio,
-                            avatarColor = dto.avatarColor,
-                            avatarUri = dto.avatarUrl,
-                            statusText = dto.statusText,
-                            isOnline = dto.isOnline,
-                            lastSeenMillis = dto.lastSeenMillis
+                            username = dto.username.orEmpty(),
+                            displayName = dto.fullName?.ifBlank { dto.username.orEmpty() } ?: dto.username.orEmpty(),
+                            bio = dto.bio.orEmpty(),
+                            avatarUri = dto.avatarUrl
                         )
                     }
                 } catch (_: Exception) {
@@ -1007,31 +1006,7 @@ class VibeChatRepository(
                 pushMessageToSupabase(msg)
             }
 
-            // 2. Pull Profiles
-            val profilesResp = api.getProfiles()
-            if (profilesResp.isSuccessful) {
-                val remoteProfiles = profilesResp.body().orEmpty().map { dto ->
-                    val existing = dao.getProfileById(dto.id)
-                    UserProfileEntity(
-                        id = dto.id,
-                        email = dto.email,
-                        username = dto.username,
-                        displayName = dto.displayName,
-                        bio = dto.bio,
-                        avatarColor = dto.avatarColor,
-                        avatarUri = dto.avatarUrl,
-                        statusText = dto.statusText,
-                        isOnline = dto.isOnline,
-                        lastSeenMillis = dto.lastSeenMillis,
-                        isSavedContact = existing?.isSavedContact ?: false
-                    )
-                }
-                if (remoteProfiles.isNotEmpty()) {
-                    dao.upsertProfiles(remoteProfiles)
-                }
-            }
-
-            // 3. Pull Conversations
+            // 2. Pull Conversations (do not query deprecated public.profiles table)
             val relevantConvIds = mutableSetOf<String>()
             val convResp = api.getConversations()
             if (convResp.isSuccessful) {
@@ -1196,24 +1171,6 @@ class VibeChatRepository(
         val safeRemoteAvatarUrl = candidateUrl?.takeIf {
             it.startsWith("http://") || it.startsWith("https://")
         }
-        try {
-            api.upsertProfile(
-                SupabaseProfileDto(
-                    id = profile.id,
-                    email = profile.email,
-                    username = profile.username,
-                    displayName = profile.displayName,
-                    bio = profile.bio,
-                    avatarColor = profile.avatarColor,
-                    avatarUrl = safeRemoteAvatarUrl,
-                    statusText = profile.statusText,
-                    isOnline = profile.isOnline,
-                    lastSeenMillis = profile.lastSeenMillis
-                )
-            )
-        } catch (_: Exception) {
-        }
-
         try {
             api.upsertUserTable(
                 SupabaseUserTableDto(
@@ -1397,7 +1354,50 @@ class VibeChatRepository(
         }
     }
 
-    suspend fun markConversationRead(conversationId: String, currentUserId: String = "") = withContext(Dispatchers.IO) {
+    fun recordSelfReadTimestamp(roomId: String, readAtMillis: Long) {
+        if (roomId.isBlank() || readAtMillis <= 0L) return
+        latestSelfLastReadByRoom.merge(roomId, readAtMillis) { old, new -> maxOf(old, new) }
+    }
+
+    suspend fun getSelfReadTimestamp(roomId: String): Long? = latestSelfLastReadByRoom[roomId]
+
+    suspend fun recomputeUnreadCountForRoom(
+        roomId: String,
+        selfIds: Set<String>
+    ) = withContext(Dispatchers.IO) {
+        val conv = dao.getConversationById(roomId) ?: return@withContext
+        val msgs = dao.getMessagesForConversationOnce(roomId)
+        val myLastReadAt = latestSelfLastReadByRoom[roomId]
+        val rows = msgs.map { msg ->
+            com.example.data.remote.ChatMessageRowDto(
+                id = msg.id,
+                roomId = msg.conversationId,
+                senderId = msg.senderId,
+                body = msg.content,
+                replyTo = msg.replyToMessageId,
+                createdAtMillis = msg.createdAtMillis,
+                editedAtMillis = null,
+                isEdited = false,
+                isDeleted = msg.messageType == "DELETED",
+                deliveryStatus = msg.deliveryStatus,
+                messageType = msg.messageType,
+                audioPath = msg.mediaUri,
+                voiceDurationSec = msg.voiceDurationSec,
+                waveformCsv = msg.waveformCsv
+            )
+        }
+        val unread = com.example.data.remote.SupabaseChatService.computeUnreadCount(rows, selfIds, myLastReadAt)
+        if (conv.unreadCount != unread) {
+            dao.upsertConversation(conv.copy(unreadCount = unread))
+        }
+    }
+
+    suspend fun markConversationRead(
+        conversationId: String,
+        currentUserId: String = "",
+        readAtMillis: Long = System.currentTimeMillis()
+    ) = withContext(Dispatchers.IO) {
+        recordSelfReadTimestamp(conversationId, readAtMillis)
         dao.markConversationRead(conversationId)
         if (currentUserId.isNotBlank()) {
             dao.markIncomingMessagesAsRead(conversationId, currentUserId)
@@ -1464,46 +1464,7 @@ class VibeChatRepository(
                 }
             } catch (_: Exception) {}
 
-            // 2. Try public.profiles table
-            try {
-                val orFilter = "(username.ilike.*$clean*,email.ilike.*$clean*,display_name.ilike.*$clean*)"
-                val orResp = try { api.searchProfiles(orFilter) } catch (_: Exception) { null }
-                val matchedDtos = if (orResp != null && orResp.isSuccessful && !orResp.body().isNullOrEmpty()) {
-                    orResp.body().orEmpty()
-                } else {
-                    val userResp = try { api.getProfileByUsername("ilike.*$clean*") } catch (_: Exception) { null }
-                    if (userResp != null && userResp.isSuccessful && !userResp.body().isNullOrEmpty()) {
-                        userResp.body().orEmpty()
-                    } else {
-                        val allResp = try { api.getProfiles() } catch (_: Exception) { null }
-                        if (allResp != null && allResp.isSuccessful) {
-                            allResp.body().orEmpty().filter {
-                                it.username.contains(clean, ignoreCase = true) ||
-                                it.email.contains(clean, ignoreCase = true) ||
-                                it.displayName.contains(clean, ignoreCase = true)
-                            }
-                        } else emptyList()
-                    }
-                }
-                matchedDtos.forEach { dto ->
-                    val existing = dao.getProfileById(dto.id)
-                    resultsMap[dto.id] = UserProfileEntity(
-                        id = dto.id,
-                        email = dto.email,
-                        username = dto.username,
-                        displayName = dto.displayName,
-                        bio = dto.bio,
-                        avatarColor = dto.avatarColor,
-                        avatarUri = dto.avatarUrl,
-                        statusText = dto.statusText,
-                        isOnline = dto.isOnline,
-                        lastSeenMillis = dto.lastSeenMillis,
-                        isSavedContact = existing?.isSavedContact ?: false
-                    )
-                }
-            } catch (_: Exception) {}
-
-            // 2b. Try public.public_profiles view
+            // 2. Try public.public_profiles view (deprecated public.profiles table is not queried)
             try {
                 val orFilter = "(username.ilike.*$clean*,email.ilike.*$clean*,display_name.ilike.*$clean*)"
                 val pubResp = try { api.searchPublicProfiles(orFilter) } catch (_: Exception) { null }
@@ -1888,6 +1849,17 @@ class VibeChatRepository(
             if (activeEntities.isNotEmpty()) {
                 dao.upsertStatusStories(activeEntities)
             }
+            // Refresh status authors' avatar_url from public.chat_profiles (including null when removed)
+            val jwtSub = com.example.data.remote.SupabaseClientManager.currentAccessToken
+                ?.let { com.example.util.GoogleAuthManager.extractClaimsFromJwt(it)?.userId }
+                ?.lowercase()
+            val statusAuthorIds = activeEntities
+                .map { it.userId.trim() }
+                .filter { it.isNotBlank() && it != "user_me" && it.lowercase() != jwtSub }
+                .toSet()
+            if (statusAuthorIds.isNotEmpty()) {
+                refreshPeerAvatarsFromChatProfiles(statusAuthorIds, excludeUserIds = setOfNotNull(jwtSub))
+            }
             activeEntities
         }
     }
@@ -2130,6 +2102,76 @@ class VibeChatRepository(
         dao.upsertProfile(existing.copy(avatarUri = avatarUrl))
     }
 
+    /**
+     * Refreshes other people's avatar_url from public.chat_profiles and syncs both
+     * local user_profiles and 1-on-1 conversations (including clearing to null when removed).
+     */
+    suspend fun refreshPeerAvatarsFromChatProfiles(
+        userIds: Set<String>,
+        excludeUserIds: Set<String> = emptySet()
+    ) = withContext(Dispatchers.IO) {
+        val excluded = excludeUserIds.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        val targetIds = userIds
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != "user_me" && !excluded.contains(it.lowercase()) }
+            .toSet()
+        if (targetIds.isEmpty()) return@withContext
+        val fetched = com.example.data.remote.SupabaseChatService
+            .fetchProfilesByIds(targetIds)
+            .getOrNull() ?: return@withContext
+        if (fetched.isEmpty()) return@withContext
+
+        val byLower = fetched.values.associateBy { it.id.trim().lowercase() }
+        val existingProfiles = dao.getAllProfilesOnce()
+        val existingByLower = existingProfiles.associateBy { it.id.trim().lowercase() }
+        val profilesToUpsert = mutableListOf<UserProfileEntity>()
+
+        byLower.forEach { (lowerId, dto) ->
+            if (excluded.contains(lowerId)) return@forEach
+            val existing = existingByLower[lowerId]
+            if (existing != null) {
+                val updated = existing.copy(
+                    username = dto.username?.takeIf { it.isNotBlank() } ?: existing.username,
+                    displayName = dto.displayName.takeIf { it.isNotBlank() && !it.equals("Chat", ignoreCase = true) }
+                        ?: existing.displayName,
+                    avatarUri = dto.avatarUrl
+                )
+                if (updated != existing) profilesToUpsert.add(updated)
+            } else {
+                profilesToUpsert.add(
+                    UserProfileEntity(
+                        id = dto.id,
+                        email = "",
+                        username = dto.username.orEmpty(),
+                        displayName = dto.displayName.ifBlank { dto.username ?: "Chat" },
+                        avatarUri = dto.avatarUrl,
+                        isSavedContact = false
+                    )
+                )
+            }
+        }
+        if (profilesToUpsert.isNotEmpty()) {
+            dao.upsertProfiles(profilesToUpsert)
+        }
+
+        val conversations = dao.getAllConversationsOnce()
+        val convsToUpsert = mutableListOf<ConversationEntity>()
+        conversations.forEach { conv ->
+            if (conv.isGroup) return@forEach
+            val peerLower = conv.participantIds()
+                .map { it.trim().lowercase() }
+                .firstOrNull { it.isNotBlank() && !excluded.contains(it) && byLower.containsKey(it) }
+                ?: return@forEach
+            val dto = byLower[peerLower] ?: return@forEach
+            if (conv.avatarUri != dto.avatarUrl) {
+                convsToUpsert.add(conv.copy(avatarUri = dto.avatarUrl))
+            }
+        }
+        if (convsToUpsert.isNotEmpty()) {
+            dao.upsertConversations(convsToUpsert)
+        }
+    }
+
     // --- Supabase Chat (Exact RPC & Table Contract) Helpers ---
 
     suspend fun syncChatRoomsFromSupabase(
@@ -2154,17 +2196,22 @@ class VibeChatRepository(
             rooms.forEach { room ->
                 if (!room.otherUserId.isNullOrBlank()) {
                     val existingPeer = dao.getProfileById(room.otherUserId)
+                    val resolvedPeerAvatar = if (room.otherAvatarLoaded) {
+                        room.otherAvatarUrl
+                    } else {
+                        room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingPeer?.avatarUri
+                    }
                     dao.upsertProfile(
                         (existingPeer ?: UserProfileEntity(
                             id = room.otherUserId,
                             email = "",
                             username = room.otherUsername.orEmpty(),
                             displayName = room.name,
-                            avatarUri = room.otherAvatarUrl
+                            avatarUri = resolvedPeerAvatar
                         )).copy(
                             username = room.otherUsername?.takeIf { it.isNotBlank() } ?: existingPeer?.username.orEmpty(),
                             displayName = room.name.takeIf { it.isNotBlank() } ?: existingPeer?.displayName ?: "Chat",
-                            avatarUri = room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingPeer?.avatarUri,
+                            avatarUri = resolvedPeerAvatar,
                             isSavedContact = existingPeer?.isSavedContact ?: false
                         )
                     )
@@ -2187,28 +2234,48 @@ class VibeChatRepository(
                     ?: room.otherUsername?.takeIf { it.isNotBlank() }
                     ?: "Chat"
                 val safeLastMessageText = room.lastMessageBody.ifBlank { "Message" }
+                val resolvedConvAvatar = if (!room.isGroup && room.otherAvatarLoaded) {
+                    room.otherAvatarUrl
+                } else {
+                    room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri
+                }
+                val roomMessages = payload.messagesByRoom[room.roomId].orEmpty()
+                val serverSelfReadAt = payload.selfLastReadByRoom[room.roomId] ?: room.myLastReadAtMillis
+                val localSelfReadAt = latestSelfLastReadByRoom[room.roomId]
+                val effectiveSelfReadAt = listOfNotNull(serverSelfReadAt, localSelfReadAt).maxOrNull()
+                if (effectiveSelfReadAt != null) {
+                    recordSelfReadTimestamp(room.roomId, effectiveSelfReadAt)
+                }
+                val computedUnread = if (roomMessages.isNotEmpty()) {
+                    com.example.data.remote.SupabaseChatService.computeUnreadCount(
+                        messages = roomMessages,
+                        selfIds = selfIds,
+                        myLastReadAtMillis = effectiveSelfReadAt
+                    )
+                } else {
+                    room.unreadCount
+                }
                 dao.upsertConversation(
                     (existingConv ?: ConversationEntity(
                         id = room.roomId,
                         name = resolvedName,
                         isGroup = room.isGroup,
                         avatarColor = "#0066E6",
-                        avatarUri = room.otherAvatarUrl,
+                        avatarUri = resolvedConvAvatar,
                         participantIdsCsv = participantCsv
                     )).copy(
                         name = resolvedName,
                         isGroup = room.isGroup,
                         avatarColor = if (existingConv == null || existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
-                        avatarUri = room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri,
+                        avatarUri = resolvedConvAvatar,
                         participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
                         lastMessageText = safeLastMessageText,
                         lastMessageTimestamp = room.lastMessageCreatedAtMillis,
-                        unreadCount = room.unreadCount
+                        unreadCount = computedUnread
                     )
                 )
 
                 // Persist fetched messages for this room immediately so incoming messages are ready before opening
-                val roomMessages = payload.messagesByRoom[room.roomId].orEmpty()
                 if (roomMessages.isNotEmpty()) {
                     val memberLastReadAt = payload.peerLastReadByRoom[room.roomId]
                     val latestPeerMsgAt = if (!room.isGroup) {
@@ -2238,7 +2305,11 @@ class VibeChatRepository(
                             senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
                             content = dto.body,
                             messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
-                            mediaUri = if (dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank()) dto.audioPath else existingMsg?.mediaUri,
+                            mediaUri = when {
+                                dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
+                                (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
+                                else -> existingMsg?.mediaUri
+                            },
                             voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
                             waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
                             replyToMessageId = dto.replyTo,
@@ -2263,6 +2334,7 @@ class VibeChatRepository(
     }
 
     suspend fun clearCachedChatsForSignOut() = withContext(Dispatchers.IO) {
+        latestSelfLastReadByRoom.clear()
         dao.clearAllMessages()
         dao.clearAllConversations()
         dao.clearAllStatuses()
@@ -2302,7 +2374,11 @@ class VibeChatRepository(
                     senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
                     content = dto.body,
                     messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
-                    mediaUri = if (dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank()) dto.audioPath else existingMsg?.mediaUri,
+                    mediaUri = when {
+                        dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
+                        (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
+                        else -> existingMsg?.mediaUri
+                    },
                     voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
                     waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
                     replyToMessageId = dto.replyTo,
@@ -2332,11 +2408,12 @@ class VibeChatRepository(
         peerAvatarUrl: String?
     ) = withContext(Dispatchers.IO) {
         val resolvedPeerName = peerDisplayName.ifBlank { peerUsername.ifBlank { "Chat" } }
-        if (peerId.isNotBlank()) {
-            val existingPeer = dao.getProfileById(peerId)
+        val validPeerId = peerId.trim().takeIf { com.example.data.remote.SupabaseChatService.isUuid(it) }
+        if (validPeerId != null) {
+            val existingPeer = dao.getProfileById(validPeerId)
             dao.upsertProfile(
                 (existingPeer ?: UserProfileEntity(
-                    id = peerId,
+                    id = validPeerId,
                     email = "",
                     username = peerUsername,
                     displayName = resolvedPeerName,
@@ -2351,8 +2428,7 @@ class VibeChatRepository(
                 )
             )
         }
-        val participantCsv = listOf(currentUserId, peerId)
-            .filter { it.isNotBlank() }
+        val participantCsv = listOfNotNull(currentUserId.takeIf { it.isNotBlank() }, validPeerId)
             .distinct()
             .joinToString(",")
         val existingConv = dao.getConversationById(roomId)
@@ -2376,7 +2452,7 @@ class VibeChatRepository(
                     name = resolvedPeerName,
                     avatarColor = if (existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
                     avatarUri = peerAvatarUrl ?: existingConv.avatarUri,
-                    participantIdsCsv = participantCsv.ifBlank { existingConv.participantIdsCsv }
+                    participantIdsCsv = if (validPeerId != null) participantCsv else existingConv.participantIdsCsv
                 )
             )
         }
@@ -2418,7 +2494,11 @@ class VibeChatRepository(
                 senderAvatarColor = if (isMine) currentUserColor else (senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6"),
                 content = dto.body,
                 messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
-                mediaUri = if (dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank()) dto.audioPath else existingMsg?.mediaUri,
+                mediaUri = when {
+                    dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
+                    (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
+                    else -> existingMsg?.mediaUri
+                },
                 voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
                 waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
                 replyToMessageId = dto.replyTo,
@@ -2462,6 +2542,7 @@ class VibeChatRepository(
     }
 
     suspend fun clearRoomLocally(roomId: String) = withContext(Dispatchers.IO) {
+        recordSelfReadTimestamp(roomId, System.currentTimeMillis())
         dao.clearMessagesForConversation(roomId)
         val conv = dao.getConversationById(roomId)
         if (conv != null) {
@@ -2486,6 +2567,8 @@ class VibeChatRepository(
                     lastMessageText = when {
                         latest.messageType == "DELETED" -> "This message was deleted"
                         latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
+                        latest.messageType == "IMAGE" -> "📷 ${latest.content.ifBlank { "Photo" }}"
+                        latest.messageType == "FILE" -> "📎 ${latest.content.ifBlank { "File" }}"
                         else -> latest.content
                     },
                     lastMessageTimestamp = latest.createdAtMillis,

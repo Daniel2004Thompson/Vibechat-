@@ -163,12 +163,12 @@ object SupabaseCallService {
         receiverId: String,
         isVideo: Boolean
     ): Result<CallRowDto> = withContext(Dispatchers.IO) {
-        val cleanReceiver = receiverId.trim()
-        if (cleanReceiver.isBlank()) {
-            return@withContext Result.failure(Exception("Cannot place call: receiver ID is missing."))
-        }
         if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.failure(Exception("Please sign in to place calls."))
+        }
+        val cleanReceiver = receiverId.trim()
+        if (!SupabaseChatService.isUuid(cleanReceiver)) {
+            return@withContext Result.failure(Exception("Cannot place call: valid recipient user ID is unavailable."))
         }
         try {
             val payload = JSONObject()
@@ -209,13 +209,13 @@ object SupabaseCallService {
         callId: String,
         status: String
     ): Result<CallRowDto?> = withContext(Dispatchers.IO) {
-        val cleanId = callId.trim()
-        val cleanStatus = status.trim().lowercase()
-        if (cleanId.isBlank() || cleanStatus.isBlank()) {
-            return@withContext Result.failure(Exception("Call ID and status are required."))
-        }
         if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             return@withContext Result.failure(Exception("Please sign in to update call status."))
+        }
+        val cleanId = callId.trim()
+        val cleanStatus = status.trim().lowercase()
+        if (!SupabaseChatService.isUuid(cleanId) || cleanStatus.isBlank()) {
+            return@withContext Result.failure(Exception("A valid call ID and status are required."))
         }
         try {
             val encodedId = URLEncoder.encode(cleanId, "UTF-8")
@@ -251,12 +251,12 @@ object SupabaseCallService {
      */
     suspend fun fetchLiveKitToken(callId: String): Result<LiveKitCredentials> =
         withContext(Dispatchers.IO) {
-            val cleanId = callId.trim()
-            if (cleanId.isBlank()) {
-                return@withContext Result.failure(Exception("Missing call ID for LiveKit token."))
-            }
             if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
                 return@withContext Result.failure(Exception("Please sign in to join this call."))
+            }
+            val cleanId = callId.trim()
+            if (!SupabaseChatService.isUuid(cleanId)) {
+                return@withContext Result.failure(Exception("Missing or invalid call ID for LiveKit token."))
             }
             try {
                 val payload = JSONObject()

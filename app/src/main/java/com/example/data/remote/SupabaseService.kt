@@ -71,30 +71,6 @@ interface SupabaseApiService {
         @Body request: Map<String, String>
     ): Response<SupabaseAuthResponse>
 
-    // --- Supabase PostgREST Table Endpoints ---
-    @GET("rest/v1/profiles")
-    suspend fun getProfiles(
-        @Query("select") select: String = "*"
-    ): Response<List<SupabaseProfileDto>>
-
-    @GET("rest/v1/profiles")
-    suspend fun getProfileByUsername(
-        @Query("username") usernameFilter: String,
-        @Query("select") select: String = "*"
-    ): Response<List<SupabaseProfileDto>>
-
-    @GET("rest/v1/profiles")
-    suspend fun searchProfiles(
-        @Query("or") orFilter: String,
-        @Query("select") select: String = "*"
-    ): Response<List<SupabaseProfileDto>>
-
-    @Headers("Prefer: resolution=merge-duplicates,return=representation")
-    @POST("rest/v1/profiles")
-    suspend fun upsertProfile(
-        @Body profile: SupabaseProfileDto
-    ): Response<List<SupabaseProfileDto>>
-
     // --- Supabase public.public_profiles View Endpoints ---
     @GET("rest/v1/public_profiles")
     suspend fun getPublicProfiles(
