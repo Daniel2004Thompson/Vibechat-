@@ -118,27 +118,33 @@ object GoogleAuthManager {
         return prefix.isNotEmpty() && prefix.all { it.isDigit() }
     }
 
-    internal fun formatCredentialError(type: String?, rawMessage: String?): String {
-        val clean = rawMessage?.trim().orEmpty()
-        val combined = "${type.orEmpty()} $clean"
-        return when {
+    internal fun formatCredentialError(
+        type: String?,
+        rawMessage: String?,
+        exceptionClass: String = "GetCredentialException"
+    ): String {
+        val cleanType = type?.trim().orEmpty().ifBlank { "unknown_type" }
+        val cleanMsg = rawMessage?.trim().orEmpty()
+        val combined = "$exceptionClass $cleanType $cleanMsg"
+        val hint = when {
             combined.contains("28444") ||
                 combined.contains("Developer console", ignoreCase = true) ||
                 combined.contains("DEVELOPER_ERROR", ignoreCase = true) ||
                 combined.contains("10:", ignoreCase = true) -> {
-                "Google Sign-In is misconfigured for this build's SHA-1 fingerprint. Add the Android OAuth client ID with this app's package name and SHA-1 in Google Cloud Console."
+                " Hint: Google Sign-In SHA-1/package mismatch. Add the Android OAuth client ID with this app's package name and SHA-1 in Google Cloud Console."
             }
             combined.contains("16:", ignoreCase = true) ||
                 combined.contains("Cannot find a matching credential", ignoreCase = true) -> {
-                "No matching Google credential was found on this device. Please try again."
+                " Hint: No matching Google credential was found on this device."
             }
             combined.contains("network", ignoreCase = true) ||
                 combined.contains("7:", ignoreCase = true) -> {
-                "Network error during Google Sign-In. Check your internet connection and try again."
+                " Hint: Check your internet connection and try again."
             }
-            clean.isNotBlank() -> clean
-            else -> "Google sign-in failed. Please try again."
+            else -> ""
         }
+        val detail = cleanMsg.ifBlank { "No error message provided." }
+        return "CredentialManager [$exceptionClass | $cleanType]: $detail$hint"
     }
 
     fun resolveWebClientId(context: Context): String {
@@ -221,29 +227,59 @@ object GoogleAuthManager {
                             avatarUrl = avatarUrl
                         )
                     }
-                } else {
-                    GoogleSignInResult.Error("Google sign-in returned an unsupported credential type.")
-                }
+                    } else {
+                        GoogleSignInResult.Error(
+                            "CredentialManager [UnsupportedCredential | ${credential.type}]: class=${credential.javaClass.simpleName}"
+                        )
+                    }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: GetCredentialCancellationException) {
-                GoogleSignInResult.Cancelled
-            } catch (_: NoCredentialException) {
-                GoogleSignInResult.Error("No Google account is available on this device. Add one in Settings and try again.")
+            } catch (e: GetCredentialCancellationException) {
+                val rawMessage = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                    ?: e.message?.takeIf { it.isNotBlank() }
+                    ?: e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Cancelled with no message (either dismissed by user or failed inside Google Play Services)."
+                val formatted = formatCredentialError(
+                    type = e.type,
+                    rawMessage = rawMessage,
+                    exceptionClass = e.javaClass.simpleName
+                )
+                Log.w(TAG, formatted, e)
+                GoogleSignInResult.Error(formatted)
+            } catch (e: NoCredentialException) {
+                val rawMessage = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                    ?: e.message?.takeIf { it.isNotBlank() }
+                    ?: "No Google account credential returned on this device."
+                val formatted = formatCredentialError(
+                    type = e.type,
+                    rawMessage = rawMessage,
+                    exceptionClass = e.javaClass.simpleName
+                )
+                Log.w(TAG, formatted, e)
+                GoogleSignInResult.Error(formatted)
             } catch (e: GoogleIdTokenParsingException) {
-                Log.w(TAG, "Invalid Google ID token response: ${e.message}")
-                GoogleSignInResult.Error("Could not read the selected Google account token. Please try again.")
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.localizedMessage ?: "No details"
+                val formatted = "CredentialManager [${e.javaClass.simpleName}]: $msg"
+                Log.w(TAG, formatted, e)
+                GoogleSignInResult.Error(formatted)
             } catch (e: GetCredentialException) {
                 val rawMessage = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+                    ?: e.message?.takeIf { it.isNotBlank() }
                     ?: e.localizedMessage
-                val message = formatCredentialError(e.type, rawMessage)
-                Log.w(TAG, "CredentialManager sign-in failed: type=${e.type}, msg=${rawMessage.orEmpty()}")
-                GoogleSignInResult.Error(message)
+                val formatted = formatCredentialError(
+                    type = e.type,
+                    rawMessage = rawMessage,
+                    exceptionClass = e.javaClass.simpleName
+                )
+                Log.w(TAG, formatted, e)
+                GoogleSignInResult.Error(formatted)
             } catch (e: Exception) {
-                val message = e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Google sign-in failed. Please try again."
-                Log.w(TAG, "Unexpected Google sign-in error: ${e.javaClass.simpleName}: ${e.message}")
-                GoogleSignInResult.Error(message)
+                val rawMessage = e.message?.takeIf { it.isNotBlank() }
+                    ?: e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "No details"
+                val formatted = "CredentialManager [${e.javaClass.simpleName}]: $rawMessage"
+                Log.w(TAG, formatted, e)
+                GoogleSignInResult.Error(formatted)
             }
 
             withContext(Dispatchers.Main.immediate) {

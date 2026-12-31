@@ -62,11 +62,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -138,7 +140,45 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun VibeChatRootApp() {
+fun VibeChatRootApp(
+    deferAppInitialization: Boolean = true
+) {
+    var showSplashScreen by rememberSaveable { mutableStateOf(true) }
+    var shouldMountApp by rememberSaveable { mutableStateOf(!deferAppInitialization) }
+
+    LaunchedEffect(deferAppInitialization) {
+        if (deferAppInitialization && !shouldMountApp) {
+            // Paint the lightweight splash screen on frame 1 before creating ViewModel/Room/network clients
+            withFrameNanos { }
+            shouldMountApp = true
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (shouldMountApp) {
+            VibeChatMainContent()
+        }
+
+        // Instant Splash Screen Overlay (shown immediately on frame 1, independent of ViewModel/DB init)
+        AnimatedVisibility(
+            visible = showSplashScreen,
+            enter = fadeIn(animationSpec = tween(0)),
+            exit = fadeOut(animationSpec = tween(280)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            VibeChatTheme(darkTheme = false) {
+                SplashScreen(
+                    onSplashFinished = {
+                        showSplashScreen = false
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VibeChatMainContent() {
     val context = LocalContext.current
     val viewModel: VibeChatViewModel = viewModel(
         factory = VibeChatViewModel.provideFactory(context)
@@ -167,11 +207,15 @@ fun VibeChatRootApp() {
     val typingByRoom by viewModel.typingByRoom.collectAsStateWithLifecycle()
     val blockedUserIds by viewModel.blockedUserIds.collectAsStateWithLifecycle()
     val editedMessageIds by viewModel.editedMessageIds.collectAsStateWithLifecycle()
+    val callHistory by viewModel.callHistory.collectAsStateWithLifecycle()
+    val hasMoreOlderByRoom by viewModel.hasMoreOlderByRoom.collectAsStateWithLifecycle()
+    val loadingOlderRoomIds by viewModel.loadingOlderRoomIds.collectAsStateWithLifecycle()
 
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val activeMessages by viewModel.activeConversationMessages.collectAsStateWithLifecycle()
     val replyingToMessage by viewModel.replyingToMessage.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerNotification.collectAsStateWithLifecycle()
+    val googleAuthError by viewModel.googleAuthError.collectAsStateWithLifecycle()
     val uploadingMediaItems by viewModel.uploadingMediaItems.collectAsStateWithLifecycle()
     val failedMediaSends by viewModel.failedMediaSends.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
@@ -201,7 +245,6 @@ fun VibeChatRootApp() {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.CHATS) }
     var overlayRoute by rememberSaveable { mutableStateOf(OverlayRoute.NONE) }
     var activeStatusGroup by remember { mutableStateOf<GroupedStatusUser?>(null) }
-    var showSplashScreen by rememberSaveable { mutableStateOf(true) }
 
     val unviewedStatusCount = groupedStatuses.count { it.hasUnviewed }
 
@@ -296,6 +339,8 @@ fun VibeChatRootApp() {
                             overlayRoute = OverlayRoute.NONE
                         }
                     },
+                    googleAuthError = googleAuthError,
+                    onSetGoogleAuthError = viewModel::setGoogleAuthError,
                     onShowMessage = viewModel::showBanner
                 )
             } else {
@@ -367,6 +412,13 @@ fun VibeChatRootApp() {
                             editedMessageIds = editedMessageIds,
                             uploadingMediaItems = uploadingMediaItems.filter { it.roomId == roomId },
                             failedMediaSends = failedMediaSends.filter { it.roomId == roomId },
+                            calls = callHistory,
+                            resolvedPeerId = resolvedPeerId,
+                            hasMoreOlder = roomId != null && hasMoreOlderByRoom[roomId] == true,
+                            isLoadingOlder = roomId != null && loadingOlderRoomIds.contains(roomId),
+                            onLoadOlderMessages = {
+                                roomId?.let { viewModel.loadOlderMessages(it) }
+                            },
                             onToggleBlockContact = {
                                 val targetId = resolvedPeerId.orEmpty()
                                 if (targetId.isNotBlank() || !roomId.isNullOrBlank()) {
@@ -743,6 +795,7 @@ fun VibeChatRootApp() {
                                                     isStartingExactChat = isStartingExactChat,
                                                     onlineUserIds = onlineUserIds,
                                                     latestMessageStatuses = latestMessageStatuses,
+                                                    callHistory = callHistory,
                                                     onSearchExactUser = viewModel::searchExactUserByUsername,
                                                     onStartChatByExactUsername = { username ->
                                                         viewModel.startChatByExactUsername(username) {
@@ -932,20 +985,6 @@ fun VibeChatRootApp() {
                         )
                     }
                 }
-            }
-
-            // Animated Splash Screen Overlay
-            AnimatedVisibility(
-                visible = showSplashScreen,
-                enter = fadeIn(),
-                exit = fadeOut(animationSpec = tween(450)),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                SplashScreen(
-                    onSplashFinished = {
-                        showSplashScreen = false
-                    }
-                )
             }
         }
     }

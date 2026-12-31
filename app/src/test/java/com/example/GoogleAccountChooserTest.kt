@@ -101,20 +101,61 @@ class GoogleAccountChooserTest {
     }
 
     @Test
-    fun `formatCredentialError returns actionable message for developer error and network failures`() {
+    fun `formatCredentialError preserves exception class type raw message and actionable hint`() {
         val devErr = GoogleAuthManager.formatCredentialError(
-            "androidx.credentials.TYPE_GET_CREDENTIAL_EXCEPTION",
-            "[28444] Developer console is not set up correctly."
+            type = "androidx.credentials.TYPE_GET_CREDENTIAL_EXCEPTION",
+            rawMessage = "[28444] Developer console is not set up correctly.",
+            exceptionClass = "GetCredentialUnknownException"
         )
+        assertTrue(devErr.contains("GetCredentialUnknownException"))
+        assertTrue(devErr.contains("TYPE_GET_CREDENTIAL_EXCEPTION"))
+        assertTrue(devErr.contains("[28444] Developer console is not set up correctly."))
         assertTrue(devErr.contains("SHA-1"))
 
-        val netErr = GoogleAuthManager.formatCredentialError(
-            "androidx.credentials.TYPE_GET_CREDENTIAL_EXCEPTION",
-            "7: Network error occurred"
+        val cancelErr = GoogleAuthManager.formatCredentialError(
+            type = "androidx.credentials.TYPE_GET_CREDENTIAL_CANCELLATION_EXCEPTION",
+            rawMessage = "activity is cancelled by the user.",
+            exceptionClass = "GetCredentialCancellationException"
         )
-        assertTrue(netErr.contains("Network error"))
+        assertTrue(cancelErr.contains("GetCredentialCancellationException"))
+        assertTrue(cancelErr.contains("TYPE_GET_CREDENTIAL_CANCELLATION_EXCEPTION"))
+        assertTrue(cancelErr.contains("activity is cancelled by the user."))
+
+        val netErr = GoogleAuthManager.formatCredentialError(
+            type = "androidx.credentials.TYPE_GET_CREDENTIAL_EXCEPTION",
+            rawMessage = "7: Network error occurred"
+        )
+        assertTrue(netErr.contains("7: Network error occurred"))
+        assertTrue(netErr.contains("internet connection"))
 
         val fallback = GoogleAuthManager.formatCredentialError("other", "")
-        assertTrue(fallback.contains("Google sign-in failed"))
+        assertEquals("CredentialManager [GetCredentialException | other]: No error message provided.", fallback)
+    }
+
+    @Test
+    fun `auth flow screen shows persistent google sign in error card and dismisses cleanly`() {
+        val errorText = "Supabase signInWithIdToken [HTTP 400]: Nonce mismatch | raw: {\"msg\":\"Nonce mismatch\"}"
+        var currentError: String? = errorText
+
+        composeTestRule.setContent {
+            VibeChatTheme(darkTheme = false) {
+                AuthFlowScreen(
+                    isLoading = false,
+                    googleAuthError = currentError,
+                    onSetGoogleAuthError = { currentError = it },
+                    onSignInPassword = { _, _ -> },
+                    onSignUpEmail = { _, _, _, _, _, _, _ -> },
+                    onRequestOtp = { _, _, _, _ -> },
+                    onVerifyOtp = { _, _, _, _, _ -> },
+                    onShowMessage = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("google_signin_error_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText(errorText).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("google_signin_error_dismiss").performClick()
+        assertEquals(null, currentError)
     }
 }
+

@@ -40,6 +40,7 @@ object SupabaseCallService {
     const val LIVEKIT_TOKEN_FUNCTION_URL =
         "https://dktdmacqwloszwkvprcy.supabase.co/functions/v1/livekit-token"
 
+    const val STATUS_RINGING = "ringing"
     const val STATUS_ACCEPTED = "accepted"
     const val STATUS_DECLINED = "declined"
     const val STATUS_ENDED = "ended"
@@ -129,6 +130,22 @@ object SupabaseCallService {
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    fun parseCallListResponse(rawBody: String): List<CallRowDto> {
+        val trimmed = rawBody.trim()
+        if (trimmed.isBlank() || trimmed == "null" || !trimmed.startsWith("[")) return emptyList()
+        return try {
+            val arr = JSONArray(trimmed)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    parseCallRow(obj)?.let(::add)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
@@ -242,6 +259,86 @@ object SupabaseCallService {
             }
         } catch (e: Exception) {
             Result.failure(Exception(e.localizedMessage ?: "Failed to update call status."))
+        }
+    }
+
+    /**
+     * Fetches call history rows involving the signed-in user from public.calls.
+     */
+    suspend fun fetchCallsForUser(
+        userId: String,
+        limit: Int = 200
+    ): Result<List<CallRowDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to load call history."))
+        }
+        val cleanUid = userId.trim()
+        if (!SupabaseChatService.isUuid(cleanUid)) {
+            return@withContext Result.failure(Exception("A valid user ID is required to load call history."))
+        }
+        try {
+            val encodedUid = URLEncoder.encode(cleanUid, "UTF-8")
+            val safeLimit = limit.coerceIn(1, 500)
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url("${projectBaseUrl()}/rest/v1/calls?select=*&or=(caller_id.eq.$encodedUid,receiver_id.eq.$encodedUid)&order=created_at.desc&limit=$safeLimit")
+                    .get()
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not load call history"))
+                    )
+                }
+                Result.success(parseCallListResponse(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to load call history."))
+        }
+    }
+
+    /**
+     * Fetches call history rows strictly between two users from public.calls.
+     */
+    suspend fun fetchCallsBetween(
+        selfId: String,
+        peerId: String,
+        limit: Int = 100
+    ): Result<List<CallRowDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to load call history."))
+        }
+        val cleanSelf = selfId.trim()
+        val cleanPeer = peerId.trim()
+        if (!SupabaseChatService.isUuid(cleanSelf) || !SupabaseChatService.isUuid(cleanPeer)) {
+            return@withContext Result.failure(Exception("Valid participant user IDs are required."))
+        }
+        try {
+            val encodedSelf = URLEncoder.encode(cleanSelf, "UTF-8")
+            val encodedPeer = URLEncoder.encode(cleanPeer, "UTF-8")
+            val safeLimit = limit.coerceIn(1, 500)
+            val url = "${projectBaseUrl()}/rest/v1/calls?select=*" +
+                "&or=(and(caller_id.eq.$encodedSelf,receiver_id.eq.$encodedPeer),and(caller_id.eq.$encodedPeer,receiver_id.eq.$encodedSelf))" +
+                "&order=created_at.asc&limit=$safeLimit"
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url(url)
+                    .get()
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not load call history"))
+                    )
+                }
+                Result.success(parseCallListResponse(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to load call history."))
         }
     }
 

@@ -42,10 +42,12 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -118,15 +120,21 @@ fun AuthFlowScreen(
     onSignInGoogle: (String, String, String, String, String?) -> Unit = { _, _, _, _, _ -> },
     onRequestPasswordReset: (String, () -> Unit) -> Unit = { _, _ -> },
     onVerifyPasswordReset: (String, String, String) -> Unit = { _, _, _ -> },
+    googleAuthError: String? = null,
+    onSetGoogleAuthError: (String?) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var isGoogleSignInLoading by remember { mutableStateOf(false) }
+    var localGoogleError by remember { mutableStateOf<String?>(null) }
+    val visibleGoogleError = googleAuthError?.takeIf { it.isNotBlank() } ?: localGoogleError
 
     val openGoogleAuth: () -> Unit = {
         if (!isGoogleSignInLoading) {
             isGoogleSignInLoading = true
+            localGoogleError = null
+            onSetGoogleAuthError(null)
             GoogleAuthManager.launchGoogleSignIn(
                 context = context,
                 scope = coroutineScope
@@ -134,6 +142,8 @@ fun AuthFlowScreen(
                 isGoogleSignInLoading = false
                 when (result) {
                     is GoogleSignInResult.Success -> {
+                        localGoogleError = null
+                        onSetGoogleAuthError(null)
                         onSignInGoogle(
                             result.idToken,
                             result.rawNonce,
@@ -143,9 +153,16 @@ fun AuthFlowScreen(
                         )
                     }
                     is GoogleSignInResult.Error -> {
+                        localGoogleError = result.message
+                        onSetGoogleAuthError(result.message)
                         onShowMessage(result.message)
                     }
-                    GoogleSignInResult.Cancelled -> Unit
+                    GoogleSignInResult.Cancelled -> {
+                        val msg = "Google sign-in returned Cancelled with no error details."
+                        localGoogleError = msg
+                        onSetGoogleAuthError(msg)
+                        onShowMessage(msg)
+                    }
                 }
             }
         }
@@ -370,6 +387,56 @@ fun AuthFlowScreen(
                         },
                         onBack = { step = AuthStep.FORGOT_PASSWORD }
                     )
+                }
+            }
+        }
+
+        if (!visibleGoogleError.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 16.dp)
+                    .testTag("google_signin_error_card")
+            ) {
+                Column(modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 6.dp)) {
+                    Text(
+                        text = "Google Sign-In Error",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SelectionContainer {
+                        Text(
+                            text = visibleGoogleError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                localGoogleError = null
+                                onSetGoogleAuthError(null)
+                            },
+                            modifier = Modifier.testTag("google_signin_error_dismiss")
+                        ) {
+                            Text(
+                                text = "Dismiss",
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }

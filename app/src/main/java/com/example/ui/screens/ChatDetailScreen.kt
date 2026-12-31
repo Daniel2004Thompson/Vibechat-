@@ -67,6 +67,11 @@ import com.example.ui.viewmodel.FailedMediaSend
 import com.example.ui.viewmodel.UploadingMediaItem
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.CallMade
+import androidx.compose.material.icons.filled.CallMissed
+import androidx.compose.material.icons.filled.CallReceived
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Spellcheck
@@ -75,6 +80,17 @@ import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
+import com.example.data.remote.CallRowDto
+import com.example.util.CallDirection
+import com.example.util.CallEntryPresentation
+import com.example.util.CallHistoryHelper
+import com.example.util.ChatTimelineItem
+import com.example.util.EffectiveCallStatus
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -123,6 +139,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -173,6 +190,11 @@ fun ChatDetailScreen(
     editedMessageIds: Set<String> = emptySet(),
     uploadingMediaItems: List<UploadingMediaItem> = emptyList(),
     failedMediaSends: List<FailedMediaSend> = emptyList(),
+    calls: List<CallRowDto> = emptyList(),
+    resolvedPeerId: String? = null,
+    hasMoreOlder: Boolean = false,
+    isLoadingOlder: Boolean = false,
+    onLoadOlderMessages: () -> Unit = {},
     onToggleBlockContact: () -> Unit = {},
     onBack: () -> Unit,
     onOpenInfo: () -> Unit,
@@ -354,9 +376,90 @@ fun ChatDetailScreen(
 
 
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    val isSelfChat = conversation?.id?.startsWith("conv_self_") == true ||
+        conversation?.name?.endsWith("(You)") == true ||
+        conversation?.name?.contains("(Message yourself)") == true
+
+    var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(calls) {
+        while (true) {
+            val currentNow = System.currentTimeMillis()
+            nowMillis = currentNow
+            val nextDelay = CallHistoryHelper.nextRingingExpiryDelayMillis(calls, currentNow) ?: break
+            delay(nextDelay)
+        }
+    }
+
+    val selfCallIds = remember(currentUserId, currentEmail, currentCanonicalId) {
+        setOf(currentUserId, currentEmail, currentCanonicalId)
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }
+    val peerCallIds = remember(conversation, otherContact, resolvedPeerId, selfCallIds) {
+        buildSet {
+            resolvedPeerId?.trim()?.lowercase()?.takeIf { it.isNotBlank() && !selfCallIds.contains(it) }?.let(::add)
+            otherContact?.id?.trim()?.lowercase()?.takeIf { it.isNotBlank() && !selfCallIds.contains(it) }?.let(::add)
+            conversation?.participantIds()?.forEach { pid ->
+                val clean = pid.trim().lowercase()
+                if (clean.isNotBlank() && !selfCallIds.contains(clean)) add(clean)
+            }
+        }
+    }
+    val timelineItems = remember(messages, calls, selfCallIds, peerCallIds, conversation?.isGroup, isSelfChat, nowMillis) {
+        CallHistoryHelper.buildChatTimeline(
+            messages = messages,
+            calls = calls,
+            selfIds = selfCallIds,
+            peerIds = peerCallIds,
+            isGroup = conversation?.isGroup == true,
+            isSelfChat = isSelfChat,
+            nowMillis = nowMillis
+        )
+    }
+
+    var didInitialScroll by remember(conversation?.id) { mutableStateOf(false) }
+    var previousFirstKey by remember(conversation?.id) { mutableStateOf<String?>(null) }
+    var previousLastKey by remember(conversation?.id) { mutableStateOf<String?>(null) }
+    var previousCount by remember(conversation?.id) { mutableIntStateOf(0) }
+
+    val headerOffset = (if (isSelfChat) 1 else 0) + (if (hasMoreOlder || isLoadingOlder) 1 else 0)
+
+    LaunchedEffect(timelineItems, conversation?.id) {
+        if (timelineItems.isEmpty()) {
+            previousFirstKey = null
+            previousLastKey = null
+            previousCount = 0
+            return@LaunchedEffect
+        }
+        val firstKey = timelineItems.first().key
+        val lastKey = timelineItems.last().key
+        val countDiff = timelineItems.size - previousCount
+        when {
+            !didInitialScroll -> {
+                listState.scrollToItem(headerOffset + timelineItems.lastIndex)
+                didInitialScroll = true
+            }
+            previousLastKey != lastKey -> {
+                listState.animateScrollToItem(headerOffset + timelineItems.lastIndex)
+            }
+            previousFirstKey != firstKey && countDiff > 0 -> {
+                val anchorIndex = (listState.firstVisibleItemIndex + countDiff)
+                    .coerceIn(0, headerOffset + timelineItems.lastIndex)
+                listState.scrollToItem(anchorIndex, listState.firstVisibleItemScrollOffset)
+            }
+        }
+        previousFirstKey = firstKey
+        previousLastKey = lastKey
+        previousCount = timelineItems.size
+    }
+
+    LaunchedEffect(listState, hasMoreOlder, isLoadingOlder, didInitialScroll, conversation?.id) {
+        if (!hasMoreOlder || isLoadingOlder || !didInitialScroll) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }.collect { firstVisible ->
+            if (firstVisible <= 2 && timelineItems.isNotEmpty()) {
+                onLoadOlderMessages()
+            }
         }
     }
 
@@ -366,10 +469,6 @@ fun ChatDetailScreen(
             voiceRecorderHelper.release()
         }
     }
-
-    val isSelfChat = conversation?.id?.startsWith("conv_self_") == true ||
-        conversation?.name?.endsWith("(You)") == true ||
-        conversation?.name?.contains("(Message yourself)") == true
 
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val headerIconTint = if (isDark) MaterialTheme.colorScheme.onSurface else VibeNavy
@@ -661,6 +760,31 @@ fun ChatDetailScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+            if (hasMoreOlder || isLoadingOlder) {
+                item(key = "load_older_messages_header") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                            .testTag("older_messages_loader"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isLoadingOlder) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Text(
+                                text = "Scroll up for older messages",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
             if (isSelfChat) {
                 item(key = "self_chat_info_card") {
                     Card(
@@ -710,10 +834,10 @@ fun ChatDetailScreen(
                 }
             }
 
-            itemsIndexed(messages, key = { _, msg -> msg.id }) { index, msg ->
-                val prevMsg = messages.getOrNull(index - 1)
-                val currHeader = DateUtils.formatDateHeader(msg.createdAtMillis)
-                val prevHeader = prevMsg?.let { DateUtils.formatDateHeader(it.createdAtMillis) }
+            itemsIndexed(timelineItems, key = { _, item -> item.key }) { index, item ->
+                val prevItem = timelineItems.getOrNull(index - 1)
+                val currHeader = DateUtils.formatDateHeader(item.timestampMillis)
+                val prevHeader = prevItem?.let { DateUtils.formatDateHeader(it.timestampMillis) }
 
                 if (currHeader != prevHeader) {
                     Box(
@@ -737,19 +861,33 @@ fun ChatDetailScreen(
                     }
                 }
 
-                val isOutgoing = msg.senderId == currentUserId ||
-                    (currentEmail.isNotBlank() && msg.senderId.equals(currentEmail, ignoreCase = true)) ||
-                    (currentCanonicalId.isNotBlank() && msg.senderId.equals(currentCanonicalId, ignoreCase = true))
-                MessageBubbleItem(
-                    message = msg,
-                    isGroup = conversation?.isGroup == true,
-                    isOutgoing = isOutgoing,
-                    isEdited = editedMessageIds.contains(msg.id),
-                    voiceRecorderHelper = voiceRecorderHelper,
-                    translateState = translateState,
-                    onLongPress = { selectedMessageForActions = msg },
-                    onQuickReaction = { emoji -> onToggleReaction(msg.id, emoji) }
-                )
+                when (item) {
+                    is ChatTimelineItem.Message -> {
+                        val msg = item.message
+                        val isOutgoing = msg.senderId == currentUserId ||
+                            (currentEmail.isNotBlank() && msg.senderId.equals(currentEmail, ignoreCase = true)) ||
+                            (currentCanonicalId.isNotBlank() && msg.senderId.equals(currentCanonicalId, ignoreCase = true))
+                        MessageBubbleItem(
+                            message = msg,
+                            isGroup = conversation?.isGroup == true,
+                            isOutgoing = isOutgoing,
+                            isEdited = editedMessageIds.contains(msg.id),
+                            voiceRecorderHelper = voiceRecorderHelper,
+                            translateState = translateState,
+                            onLongPress = { selectedMessageForActions = msg },
+                            onQuickReaction = { emoji -> onToggleReaction(msg.id, emoji) }
+                        )
+                    }
+                    is ChatTimelineItem.Call -> {
+                        CallHistoryBubbleItem(
+                            presentation = item.presentation,
+                            isDark = isDark,
+                            onClick = {
+                                if (item.presentation.isVideo) onStartVideoCall() else onStartVoiceCall()
+                            }
+                        )
+                    }
+                }
             }
 
             if (isPeerTyping && !isContactBlocked && !isSelfChat) {
@@ -2401,3 +2539,165 @@ private fun TypingIndicatorBubble(isDark: Boolean) {
         }
     }
 }
+
+@Composable
+private fun CallHistoryBubbleItem(
+    presentation: CallEntryPresentation,
+    isDark: Boolean,
+    onClick: () -> Unit
+) {
+    val isOutgoing = presentation.direction == CallDirection.OUTGOING
+    val isMissedIncoming = presentation.isErrorStyle
+    val accentColor = when {
+        isMissedIncoming -> MaterialTheme.colorScheme.error
+        isOutgoing && !isDark -> VibeBlue
+        isOutgoing && isDark -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val bubbleColor = when {
+        isMissedIncoming && isDark -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+        isMissedIncoming && !isDark -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+        isOutgoing && isDark -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        isOutgoing && !isDark -> Color(0xFFE7F1FF)
+        isDark -> MaterialTheme.colorScheme.surface
+        else -> Color.White
+    }
+    val borderColor = when {
+        isMissedIncoming -> MaterialTheme.colorScheme.error.copy(alpha = 0.32f)
+        isOutgoing && isDark -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+        isOutgoing && !isDark -> Color(0xFFD0E3FF)
+        isDark -> MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+        else -> Color(0xFFDDEAFF)
+    }
+    val bubbleShape = if (isOutgoing) {
+        RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 6.dp)
+    } else {
+        RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 18.dp, bottomStart = 6.dp)
+    }
+    val iconVector = when {
+        isMissedIncoming && presentation.isVideo -> Icons.Default.VideocamOff
+        isMissedIncoming -> Icons.Default.CallMissed
+        presentation.effectiveStatus == EffectiveCallStatus.DECLINED && !isOutgoing -> Icons.Default.CallEnd
+        presentation.isVideo -> Icons.Default.Videocam
+        isOutgoing -> Icons.Default.CallMade
+        else -> Icons.Default.CallReceived
+    }
+    val subtitleText = presentation.subtitle ?: when {
+        isMissedIncoming || (presentation.effectiveStatus == EffectiveCallStatus.DECLINED && !isOutgoing) ->
+            "Tap to call back"
+        else -> null
+    }
+    val timeText = remember(presentation.timestampMillis) {
+        if (presentation.timestampMillis > 0L) {
+            DateUtils.formatMessageTime(presentation.timestampMillis)
+        } else {
+            ""
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
+    ) {
+        Surface(
+            onClick = onClick,
+            shape = bubbleShape,
+            color = bubbleColor,
+            border = BorderStroke(1.dp, borderColor),
+            shadowElevation = if (isDark) 0.dp else 1.5.dp,
+            modifier = Modifier
+                .widthIn(min = 210.dp, max = 300.dp)
+                .defaultMinSize(minHeight = 56.dp)
+                .testTag("call_history_item_${presentation.callId}")
+                .semantics {
+                    contentDescription = buildString {
+                        append(presentation.title)
+                        if (!presentation.subtitle.isNullOrBlank()) {
+                            append(", ")
+                            append(presentation.subtitle)
+                        }
+                        if (timeText.isNotBlank()) {
+                            append(", ")
+                            append(timeText)
+                        }
+                        append(if (presentation.isVideo) ". Tap to start video call." else ". Tap to start voice call.")
+                    }
+                }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = accentColor.copy(alpha = 0.15f),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = iconVector,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = presentation.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isMissedIncoming) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!subtitleText.isNullOrBlank()) {
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isMissedIncoming) {
+                                MaterialTheme.colorScheme.error.copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (presentation.isVideo) Icons.Default.Videocam else Icons.Default.Call,
+                        contentDescription = null,
+                        tint = accentColor.copy(alpha = 0.85f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    if (timeText.isNotBlank()) {
+                        Text(
+                            text = timeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

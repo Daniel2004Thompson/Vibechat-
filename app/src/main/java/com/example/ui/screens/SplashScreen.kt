@@ -42,7 +42,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ui.components.VibeChatBrandHeader
+import androidx.compose.foundation.Image
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import com.example.ui.components.VibeWaveBackgroundSignUp
 import com.example.ui.components.VibeWaveBackgroundSoftBottom
 import com.example.ui.theme.VibeBlue
@@ -52,25 +55,20 @@ import kotlinx.coroutines.delay
 @Composable
 fun SplashScreen(
     onSplashFinished: () -> Unit,
-    durationMillis: Long = 1600L
+    durationMillis: Long = 900L
 ) {
-    val scaleAnim = remember { Animatable(0.82f) }
-    val alphaAnim = remember { Animatable(0f) }
+    val scaleAnim = remember { Animatable(0.94f) }
     var showFooter by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         scaleAnim.animateTo(
             targetValue = 1.0f,
-            animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing)
+            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
         )
     }
 
     LaunchedEffect(Unit) {
-        alphaAnim.animateTo(
-            targetValue = 1.0f,
-            animationSpec = tween(durationMillis = 450, easing = LinearEasing)
-        )
-        delay(180)
+        delay(140)
         showFooter = true
         delay(durationMillis)
         onSplashFinished()
@@ -101,6 +99,7 @@ fun SplashScreen(
         ) {
             val isCompactHeight = maxHeight < 560.dp
             val logoSize = minOf(maxWidth * 0.24f, maxHeight * 0.14f).coerceIn(58.dp, 96.dp)
+            val fullLogoHeight = (logoSize.value * 1.72f).coerceIn(96f, 196f).dp
             val titleSize = if (maxWidth < 340.dp || isCompactHeight) 30.sp else 38.sp
 
             Column(
@@ -110,17 +109,28 @@ fun SplashScreen(
             ) {
                 Spacer(modifier = Modifier.height(if (isCompactHeight) 8.dp else 32.dp))
 
-                Box(
-                    modifier = Modifier
-                        .scale(scaleAnim.value)
-                        .alpha(alphaAnim.value),
-                    contentAlignment = Alignment.Center
+                Column(
+                    modifier = Modifier.scale(scaleAnim.value),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    VibeChatBrandHeader(
-                        logoSize = logoSize,
-                        titleSize = titleSize,
-                        showTagline = true,
-                        tagline = "Connect • Chat • Be You"
+                    Image(
+                        painter = painterResource(id = R.drawable.vibechat_splash_logo),
+                        contentDescription = "VibeChat",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(
+                            width = fullLogoHeight * (511f / 390f),
+                            height = fullLogoHeight
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Connect • Chat • Be You",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = if (titleSize >= 36.sp) 14.sp else 12.5.sp,
+                            letterSpacing = 0.4.sp
+                        ),
+                        color = VibeSlateText,
+                        fontWeight = FontWeight.Medium
                     )
                 }
 

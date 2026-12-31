@@ -125,6 +125,31 @@ interface VibeChatDao {
     @Query("SELECT * FROM messages WHERE id = :messageId LIMIT 1")
     suspend fun getMessageById(messageId: String): MessageEntity?
 
+    @Query("SELECT * FROM messages WHERE id IN (:ids)")
+    suspend fun getMessagesByIds(ids: List<String>): List<MessageEntity>
+
+    @Query("SELECT * FROM user_profiles WHERE id IN (:ids)")
+    suspend fun getProfilesByIds(ids: List<String>): List<UserProfileEntity>
+
+    @Query("SELECT * FROM conversations WHERE id IN (:ids)")
+    suspend fun getConversationsByIds(ids: List<String>): List<ConversationEntity>
+
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAtMillis ASC LIMIT 1")
+    suspend fun getOldestMessageForConversation(conversationId: String): MessageEntity?
+
+    @Query("""
+        SELECT COUNT(*) FROM messages
+        WHERE conversationId = :conversationId
+          AND messageType != 'DELETED'
+          AND LOWER(senderId) NOT IN (:selfIdsLower)
+          AND createdAtMillis > :readCutoffMillis
+    """)
+    suspend fun countUnreadMessagesForConversation(
+        conversationId: String,
+        selfIdsLower: List<String>,
+        readCutoffMillis: Long
+    ): Int
+
     @Query("SELECT * FROM messages ORDER BY createdAtMillis ASC")
     suspend fun getAllMessagesOnce(): List<MessageEntity>
 
@@ -139,6 +164,9 @@ interface VibeChatDao {
 
     @Query("DELETE FROM messages WHERE id = :messageId")
     suspend fun deleteMessageById(messageId: String)
+
+    @Query("DELETE FROM messages WHERE id IN (:ids)")
+    suspend fun deleteMessagesByIds(ids: List<String>)
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun clearMessagesForConversation(conversationId: String)

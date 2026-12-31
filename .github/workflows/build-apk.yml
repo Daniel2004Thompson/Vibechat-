@@ -104,6 +104,43 @@ jobs:
           APK_SOURCE=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
           cp "$APK_SOURCE" "dist-apk/VibeChat-v${{ steps.app_version.outputs.version }}-debug.apk"
 
+      - name: Print APK package name and SHA-1
+        run: |
+          APK_FILE="dist-apk/VibeChat-v${{ steps.app_version.outputs.version }}-debug.apk"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          PACKAGE_NAME=""
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
+            PACKAGE_NAME=$("$BUILD_TOOLS_DIR/aapt2" dump packagename "$APK_FILE" 2>/dev/null || true)
+          elif [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/aapt" ]; then
+            PACKAGE_NAME=$("$BUILD_TOOLS_DIR/aapt" dump badging "$APK_FILE" 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1 || true)
+          fi
+
+          CERT_INFO=""
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            CERT_INFO=$("$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$APK_FILE" 2>&1 || true)
+          fi
+          if [ -z "$CERT_INFO" ]; then
+            CERT_INFO=$(keytool -printcert -jarfile "$APK_FILE" 2>&1 || true)
+          fi
+
+          SHA1_LINE=$(echo "$CERT_INFO" | grep -iE 'SHA-1|SHA1' | head -n 1 || true)
+          SHA256_LINE=$(echo "$CERT_INFO" | grep -iE 'SHA-256|SHA256' | head -n 1 || true)
+
+          echo "=== APK Identity & Signing ==="
+          echo "APK File: $APK_FILE"
+          echo "Package Name: ${PACKAGE_NAME:-unknown}"
+          echo "$CERT_INFO"
+
+          {
+            echo "### APK Identity & Signing"
+            echo "- **APK:** \`$APK_FILE\`"
+            echo "- **Package Name:** \`${PACKAGE_NAME:-unknown}\`"
+            echo "- **SHA-1:** \`${SHA1_LINE:-unavailable}\`"
+            echo "- **SHA-256:** \`${SHA256_LINE:-unavailable}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:

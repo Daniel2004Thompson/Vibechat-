@@ -1,7 +1,12 @@
 package com.example.data.remote
 
 import com.example.BuildConfig
+import com.example.util.SyncCursorStore
+import com.example.util.SyncProfiler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -49,7 +54,12 @@ data class VisibleRoomsSyncResult(
     val rooms: List<ChatRoomSummaryDto>,
     val messagesByRoom: Map<String, List<ChatMessageRowDto>>,
     val peerLastReadByRoom: Map<String, Long> = emptyMap(),
-    val selfLastReadByRoom: Map<String, Long> = emptyMap()
+    val selfLastReadByRoom: Map<String, Long> = emptyMap(),
+    val isIncremental: Boolean = false,
+    val hiddenIds: Set<String> = emptySet(),
+    val latestCursorMillis: Long = 0L,
+    val hasMoreOlderByRoom: Map<String, Boolean> = emptyMap(),
+    val exactUnreadCountsByRoom: Map<String, Int> = emptyMap()
 )
 
 data class ChatMessageRowDto(
@@ -91,7 +101,90 @@ data class ChatMessageRowDto(
  */
 object SupabaseChatService {
 
+    const val DEFAULT_ROOM_PAGE_SIZE = 30
+    const val FIRST_SYNC_RECENT_LIMIT = 150
+    const val INCREMENTAL_CHANGES_LIMIT = 300
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    @Volatile
+    private var cachedProfileIdCol: String? = null
+
+    @Volatile
+    private var cachedMemberUserCol: String? = null
+
+    @Volatile
+    private var cachedChangeFilterMode: String? = null
+
+    @Volatile
+    private var appContextRef: android.content.Context? = null
+
+    fun hydrateSchemaHints(context: android.content.Context) {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        if (cachedProfileIdCol == null) {
+            cachedProfileIdCol = SyncCursorStore.getProfileIdColumn(appCtx)
+        }
+        if (cachedMemberUserCol == null) {
+            cachedMemberUserCol = SyncCursorStore.getMemberUserColumn(appCtx)
+        }
+        if (cachedChangeFilterMode == null) {
+            cachedChangeFilterMode = SyncCursorStore.getMessageChangeFilterMode(appCtx)
+        }
+    }
+
+    private fun rememberProfileIdCol(col: String) {
+        cachedProfileIdCol = col
+        appContextRef?.let { SyncCursorStore.setProfileIdColumn(it, col) }
+    }
+
+    private fun rememberMemberUserCol(col: String) {
+        cachedMemberUserCol = col
+        appContextRef?.let { SyncCursorStore.setMemberUserColumn(it, col) }
+    }
+
+    private fun rememberChangeFilterMode(mode: String) {
+        cachedChangeFilterMode = mode
+        appContextRef?.let { SyncCursorStore.setMessageChangeFilterMode(it, mode) }
+    }
+
+    private fun profileIdColumnOrder(): List<String> = when (cachedProfileIdCol) {
+        "user_id" -> listOf("user_id", "id")
+        "id" -> listOf("id", "user_id")
+        else -> listOf("user_id", "id")
+    }
+
+    private fun memberUserColumnOrder(): List<String> = when (cachedMemberUserCol) {
+        "member_id" -> listOf("member_id", "user_id")
+        else -> listOf("user_id", "member_id")
+    }
+
+    internal fun buildMessagesChangedPath(
+        roomId: String?,
+        sinceIso: String,
+        filterMode: String = "full",
+        limit: Int = INCREMENTAL_CHANGES_LIMIT
+    ): String {
+        val encSince = encodeQueryValue(sinceIso)
+        val roomFilter = if (!roomId.isNullOrBlank()) "room_id=eq.${encodeQueryValue(roomId)}&" else ""
+        val orFilter = when (filterMode) {
+            "full" -> "or=(created_at.gt.$encSince,edited_at.gt.$encSince,updated_at.gt.$encSince,deleted_at.gt.$encSince)"
+            "updated" -> "or=(created_at.gt.$encSince,updated_at.gt.$encSince,deleted_at.gt.$encSince)"
+            "edited" -> "or=(created_at.gt.$encSince,edited_at.gt.$encSince,deleted_at.gt.$encSince)"
+            else -> "created_at=gt.$encSince"
+        }
+        return "/rest/v1/chat_messages?${roomFilter}${orFilter}&order=created_at.desc&limit=${limit.coerceIn(1, 500)}&select=*"
+    }
+
+    internal fun buildOlderMessagesPath(
+        roomId: String,
+        beforeIso: String,
+        limit: Int = DEFAULT_ROOM_PAGE_SIZE
+    ): String {
+        val encRoom = encodeQueryValue(roomId)
+        val encBefore = encodeQueryValue(beforeIso)
+        return "/rest/v1/chat_messages?room_id=eq.$encRoom&created_at=lt.$encBefore&order=created_at.desc&limit=${limit.coerceIn(1, 200)}&select=*"
+    }
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -198,11 +291,19 @@ object SupabaseChatService {
         }
         try {
             val encodedId = encodeQueryValue(userId)
-            var (code, body) = execute(buildRequest("/rest/v1/chat_profiles?id=eq.$encodedId&select=*&limit=1"))
-            if (code == 400 && body.contains("column", ignoreCase = true)) {
-                val alt = execute(buildRequest("/rest/v1/chat_profiles?user_id=eq.$encodedId&select=*&limit=1"))
-                code = alt.first
-                body = alt.second
+            var code = 0
+            var body = ""
+            for (col in profileIdColumnOrder()) {
+                val resp = execute(buildRequest("/rest/v1/chat_profiles?$col=eq.$encodedId&select=*&limit=1"))
+                code = resp.first
+                body = resp.second
+                if (code in 200..299) {
+                    rememberProfileIdCol(col)
+                    break
+                }
+                if (!(code == 400 && body.contains("column", ignoreCase = true))) {
+                    break
+                }
             }
             if (code !in 200..299) {
                 return@withContext Result.failure(Exception(extractError(code, body, "Failed to load profile")))
@@ -316,11 +417,19 @@ object SupabaseChatService {
                 var lastError: String? = null
                 cleaned.chunked(50).forEach { chunk ->
                     val inList = chunk.joinToString(",") { encodeQueryValue(it) }
-                    var (code, body) = execute(buildRequest("/rest/v1/chat_profiles?id=in.($inList)&select=*"))
-                    if (code == 400 && body.contains("column", ignoreCase = true)) {
-                        val alt = execute(buildRequest("/rest/v1/chat_profiles?user_id=in.($inList)&select=*"))
-                        code = alt.first
-                        body = alt.second
+                    var code = 0
+                    var body = ""
+                    for (col in profileIdColumnOrder()) {
+                        val resp = execute(buildRequest("/rest/v1/chat_profiles?$col=in.($inList)&select=*"))
+                        code = resp.first
+                        body = resp.second
+                        if (code in 200..299) {
+                            rememberProfileIdCol(col)
+                            break
+                        }
+                        if (!(code == 400 && body.contains("column", ignoreCase = true))) {
+                            break
+                        }
                     }
                     if (code !in 200..299) {
                         lastError = extractError(code, body, "Failed to load chat profiles")
@@ -934,13 +1043,87 @@ object SupabaseChatService {
 
     // --- 6. Fetch messages & rooms (hiding chats with no visible messages) ---
 
-    suspend fun fetchRoomMessages(roomId: String, hiddenIds: Set<String>? = null): Result<List<ChatMessageRowDto>> =
+    suspend fun fetchChangedMessages(
+        roomId: String? = null,
+        sinceIso: String,
+        hiddenIds: Set<String> = emptySet(),
+        limit: Int = INCREMENTAL_CHANGES_LIMIT
+    ): Result<List<ChatMessageRowDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Not signed in"))
+        }
+        val modes = buildList {
+            val cached = cachedChangeFilterMode
+            if (cached != null) add(cached)
+            listOf("full", "updated", "edited", "created").forEach {
+                if (it != cached) add(it)
+            }
+        }
+        try {
+            var lastCode = 0
+            var lastBody = ""
+            for (mode in modes) {
+                val path = buildMessagesChangedPath(roomId = roomId, sinceIso = sinceIso, filterMode = mode, limit = limit)
+                val (code, body) = execute(buildRequest(path))
+                lastCode = code
+                lastBody = body
+                if (code in 200..299) {
+                    rememberChangeFilterMode(mode)
+                    return@withContext Result.success(parseMessagesArray(body, hiddenIds).sortedBy { it.createdAtMillis })
+                }
+                if (!(code == 400 && body.contains("column", ignoreCase = true))) {
+                    break
+                }
+            }
+            Result.failure(Exception(extractError(lastCode, lastBody, "Failed to load message changes")))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchOlderRoomMessages(
+        roomId: String,
+        beforeIso: String,
+        limit: Int = DEFAULT_ROOM_PAGE_SIZE,
+        hiddenIds: Set<String>? = null
+    ): Result<List<ChatMessageRowDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Not signed in"))
+        }
+        try {
+            val hidden = hiddenIds ?: fetchHiddenMessageIds().getOrDefault(emptySet())
+            val path = buildOlderMessagesPath(roomId = roomId, beforeIso = beforeIso, limit = limit)
+            val (code, body) = execute(buildRequest(path))
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to load older messages")))
+            }
+            Result.success(parseMessagesArray(body, hidden).sortedBy { it.createdAtMillis })
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchRoomMessages(
+        roomId: String,
+        hiddenIds: Set<String>? = null,
+        limit: Int = DEFAULT_ROOM_PAGE_SIZE,
+        sinceIso: String? = null
+    ): Result<List<ChatMessageRowDto>> =
         withContext(Dispatchers.IO) {
             try {
                 val hidden = hiddenIds ?: fetchHiddenMessageIds().getOrDefault(emptySet())
+                if (!sinceIso.isNullOrBlank()) {
+                    return@withContext fetchChangedMessages(
+                        roomId = roomId,
+                        sinceIso = sinceIso,
+                        hiddenIds = hidden,
+                        limit = INCREMENTAL_CHANGES_LIMIT
+                    )
+                }
                 val encodedRoom = encodeQueryValue(roomId)
+                val safeLimit = limit.coerceIn(1, 500)
                 val (code, body) = execute(
-                    buildRequest("/rest/v1/chat_messages?room_id=eq.$encodedRoom&order=created_at.desc&limit=500&select=*")
+                    buildRequest("/rest/v1/chat_messages?room_id=eq.$encodedRoom&order=created_at.desc&limit=$safeLimit&select=*")
                 )
                 if (code !in 200..299) {
                     return@withContext Result.failure(Exception(extractError(code, body, "Failed to load messages")))
@@ -962,21 +1145,36 @@ object SupabaseChatService {
     ): Result<List<ChatRoomSummaryDto>> =
         fetchVisibleRoomsWithMessages(currentUserId, selfLabels).map { it.rooms }
 
+    private data class MyMemberLookup(
+        val roomIds: Set<String>,
+        val selfLastReadByRoom: Map<String, Long>
+    )
+
     /**
-     * Discovers room IDs the current user belongs to via chat_members.
-     * Supports user_id / member_id column names and RLS-scoped unfiltered fallback.
+     * Discovers room IDs the current user belongs to via chat_members and captures
+     * their own last_read_at timestamps in the same single pass.
      */
-    private fun fetchMyMemberRoomIds(selfIds: Set<String>): Set<String> {
+    private fun fetchMyMemberRows(selfIds: Set<String>): MyMemberLookup {
         val roomIds = linkedSetOf<String>()
+        val selfLastReadByRoom = mutableMapOf<String, Long>()
         var anySucceeded = false
 
-        for (uid in selfIds) {
+        val primaryIds = selfIds.filter { isUuid(it) }.ifEmpty { selfIds.toList() }
+        for (uid in primaryIds) {
             val encodedUid = encodeQueryValue(uid)
-            var (code, body) = execute(buildRequest("/rest/v1/chat_members?user_id=eq.$encodedUid&select=*"))
-            if (code == 400 && body.contains("column", ignoreCase = true)) {
-                val alt = execute(buildRequest("/rest/v1/chat_members?member_id=eq.$encodedUid&select=*"))
-                code = alt.first
-                body = alt.second
+            var code = 0
+            var body = ""
+            for (col in memberUserColumnOrder()) {
+                val resp = execute(buildRequest("/rest/v1/chat_members?$col=eq.$encodedUid&select=*"))
+                code = resp.first
+                body = resp.second
+                if (code in 200..299) {
+                    rememberMemberUserCol(col)
+                    break
+                }
+                if (!(code == 400 && body.contains("column", ignoreCase = true))) {
+                    break
+                }
             }
             if (code in 200..299) {
                 anySucceeded = true
@@ -991,14 +1189,18 @@ object SupabaseChatService {
                             .lowercase()
                         if (memberId.isBlank() || selfIds.contains(memberId)) {
                             roomIds.add(roomId)
+                            parseMemberReadTimestampMillis(obj)?.let { readMs ->
+                                val prev = selfLastReadByRoom[roomId]
+                                if (prev == null || readMs > prev) selfLastReadByRoom[roomId] = readMs
+                            }
                         }
                     }
                 }
             }
         }
 
-        // If filtered lookup failed or returned nothing, try RLS-scoped unfiltered chat_members read
-        if (!anySucceeded || roomIds.isEmpty()) {
+        // Only fall back to unfiltered RLS-scoped read if the filtered lookup failed completely
+        if (!anySucceeded) {
             runCatching {
                 val (code, body) = execute(buildRequest("/rest/v1/chat_members?select=*"))
                 if (code in 200..299) {
@@ -1012,61 +1214,157 @@ object SupabaseChatService {
                             .lowercase()
                         if (selfIds.isEmpty() || memberId.isBlank() || selfIds.contains(memberId)) {
                             roomIds.add(roomId)
+                            parseMemberReadTimestampMillis(obj)?.let { readMs ->
+                                val prev = selfLastReadByRoom[roomId]
+                                if (prev == null || readMs > prev) selfLastReadByRoom[roomId] = readMs
+                            }
                         }
                     }
                 }
             }
         }
 
-        return roomIds
+        return MyMemberLookup(roomIds = roomIds, selfLastReadByRoom = selfLastReadByRoom)
+    }
+
+    private fun fetchExactUnreadCount(roomId: String, selfIds: Set<String>, lastReadAtMillis: Long?): Int? {
+        if (roomId.isBlank() || selfIds.isEmpty()) return null
+        return try {
+            val encodedRoom = encodeQueryValue(roomId)
+            val selfUuid = selfIds.firstOrNull { isUuid(it) } ?: selfIds.first()
+            val encSelf = encodeQueryValue(selfUuid)
+            val readFilter = if (lastReadAtMillis != null && lastReadAtMillis > 0L) {
+                "&created_at=gt.${encodeQueryValue(Instant.ofEpochMilli(lastReadAtMillis).toString())}"
+            } else ""
+            val deleteFilters = listOf("&is_deleted=eq.false", "&deleted_at=is.null", "")
+            for (delFilter in deleteFilters) {
+                val req = Request.Builder()
+                    .url("${baseUrl()}/rest/v1/chat_messages?room_id=eq.$encodedRoom&sender_id=neq.$encSelf$delFilter$readFilter&select=id")
+                    .apply {
+                        val pubKey = BuildConfig.SUPABASE_ANON_KEY.trim()
+                        if (pubKey.isNotBlank()) header("apikey", pubKey)
+                        val jwt = SupabaseClientManager.currentAccessToken?.takeIf { it.isNotBlank() }
+                        if (jwt != null) header("Authorization", "Bearer $jwt")
+                        header("Prefer", "count=exact")
+                        header("Range", "0-0")
+                    }
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code in 200..299 || resp.code == 206) {
+                        val contentRange = resp.header("Content-Range") ?: return null
+                        return contentRange.substringAfter("/", "").toIntOrNull()
+                    }
+                    val errBody = resp.body?.string().orEmpty()
+                    if (!(resp.code == 400 && errBody.contains("column", ignoreCase = true))) {
+                        return null
+                    }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun formatMessagePreview(latest: ChatMessageRowDto): String = when {
+        latest.isDeleted -> "This message was deleted"
+        latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
+        latest.messageType == "IMAGE" -> "📷 ${latest.body.ifBlank { "Photo" }}"
+        latest.messageType == "FILE" -> "📎 ${latest.mediaName?.ifBlank { latest.body } ?: latest.body.ifBlank { "File" }}"
+        else -> latest.body.ifBlank { "Message" }
     }
 
     /**
-     * Fetches the user's rooms AND their visible messages in a single pass from Supabase,
-     * filters out hidden messages from chat_hidden, and excludes rooms with zero visible messages.
-     *
-     * Queries newest messages first (order=created_at.desc) to avoid PostgREST row-limit truncation
-     * and falls back to per-room chat_messages lookups via chat_members whenever the bulk query
-     * fails, is restricted, or omits a room the user belongs to.
+     * Fast two-mode chat-list sync:
+     *  - First sync (`sinceIso == null`): runs hidden + member lookup + recent slice in parallel,
+     *    fetches only 1 latest preview for any missing older rooms in parallel, and avoids
+     *    downloading 1,000 full message rows.
+     *  - Subsequent sync (`sinceIso != null`): fetches only changed messages (new, edited, deleted)
+     *    since the previous cursor, keeping payloads tiny and fast.
      */
     suspend fun fetchVisibleRoomsWithMessages(
         currentUserId: String,
-        selfLabels: Set<String> = emptySet()
+        selfLabels: Set<String> = emptySet(),
+        sinceIso: String? = null
     ): Result<VisibleRoomsSyncResult> =
         withContext(Dispatchers.IO) {
             if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
                 return@withContext Result.failure(Exception("Not signed in"))
             }
+            val syncStartedAtMs = System.currentTimeMillis()
+            val isIncremental = !sinceIso.isNullOrBlank()
             try {
                 val selfIds = collectSelfUserIds(currentUserId)
-                val hiddenIds = fetchHiddenMessageIds().getOrDefault(emptySet())
 
-                val groupedByRoom = linkedMapOf<String, List<ChatMessageRowDto>>()
-                var bulkError: String? = null
-                var bulkSucceeded = false
-
-                val (msgCode, msgBody) = execute(
-                    buildRequest("/rest/v1/chat_messages?select=*&order=created_at.desc&limit=1000")
-                )
-                if (msgCode in 200..299) {
-                    bulkSucceeded = true
-                    val visibleMessages = parseMessagesArray(msgBody, hiddenIds)
-                    visibleMessages.groupBy { it.roomId }.forEach { (roomId, msgs) ->
-                        groupedByRoom[roomId] = msgs.sortedBy { it.createdAtMillis }
+                // Step 1: Run hidden IDs, my member rows, and message slice ALL in parallel
+                val (hiddenIds, memberLookup, msgResult) = coroutineScope {
+                    val hiddenDeferred = async {
+                        SyncProfiler.measure("chat_hidden") { fetchHiddenMessageIds().getOrDefault(emptySet()) }
                     }
-                } else {
-                    bulkError = extractError(msgCode, msgBody, "Failed to load chats")
+                    val membersDeferred = async {
+                        SyncProfiler.measure("chat_members_self") { runCatching { fetchMyMemberRows(selfIds) }.getOrDefault(MyMemberLookup(emptySet(), emptyMap())) }
+                    }
+                    val msgsDeferred = async {
+                        if (isIncremental) {
+                            SyncProfiler.measure("chat_messages_delta") {
+                                fetchChangedMessages(roomId = null, sinceIso = sinceIso!!, hiddenIds = emptySet(), limit = INCREMENTAL_CHANGES_LIMIT)
+                            }
+                        } else {
+                            SyncProfiler.measure("chat_messages_recent") {
+                                val (code, body) = execute(
+                                    buildRequest("/rest/v1/chat_messages?select=*&order=created_at.desc&limit=$FIRST_SYNC_RECENT_LIMIT")
+                                )
+                                if (code in 200..299) {
+                                    Result.success(parseMessagesArray(body, emptySet()))
+                                } else {
+                                    Result.failure(Exception(extractError(code, body, "Failed to load chats")))
+                                }
+                            }
+                        }
+                    }
+                    Triple(hiddenDeferred.await(), membersDeferred.await(), msgsDeferred.await())
                 }
 
-                // Fallback / supplement: discover all rooms from chat_members and fetch any missing rooms directly
-                val memberRoomIds = runCatching { fetchMyMemberRoomIds(selfIds) }.getOrDefault(emptySet())
-                val missingRoomIds = memberRoomIds.filter { it !in groupedByRoom }
+                val groupedByRoom = linkedMapOf<String, List<ChatMessageRowDto>>()
+                val hasMoreOlderByRoom = mutableMapOf<String, Boolean>()
+                var bulkError: String? = null
+                var bulkSucceeded = msgResult.isSuccess
+                val rawRecentRows = msgResult.getOrNull().orEmpty()
+                if (msgResult.isSuccess) {
+                    val visibleMessages = rawRecentRows.filterNot { hiddenIds.contains(it.id) }
+                    visibleMessages.groupBy { it.roomId }.forEach { (roomId, msgs) ->
+                        groupedByRoom[roomId] = msgs.sortedBy { it.createdAtMillis }
+                        if (!isIncremental && rawRecentRows.size >= FIRST_SYNC_RECENT_LIMIT) {
+                            hasMoreOlderByRoom[roomId] = true
+                        }
+                    }
+                } else {
+                    bulkError = msgResult.exceptionOrNull()?.localizedMessage ?: "Failed to load chats"
+                }
+
+                // On first sync, fetch only the single latest message for any older member room not in the recent slice (in parallel!)
+                val memberRoomIds = memberLookup.roomIds
                 var perRoomRecoveredAny = false
-                for (roomId in missingRoomIds) {
-                    val roomMsgs = fetchRoomMessages(roomId, hiddenIds).getOrNull().orEmpty()
-                    if (roomMsgs.isNotEmpty()) {
-                        groupedByRoom[roomId] = roomMsgs.sortedBy { it.createdAtMillis }
-                        perRoomRecoveredAny = true
+                if (!isIncremental) {
+                    val missingRoomIds = memberRoomIds.filter { it !in groupedByRoom }
+                    if (missingRoomIds.isNotEmpty()) {
+                        val missingResults = SyncProfiler.measure("chat_missing_room_previews") {
+                            coroutineScope {
+                                missingRoomIds.map { roomId ->
+                                    async {
+                                        roomId to fetchRoomMessages(roomId, hiddenIds, limit = 1).getOrNull().orEmpty()
+                                    }
+                                }.awaitAll()
+                            }
+                        }
+                        missingResults.forEach { (roomId, roomMsgs) ->
+                            if (roomMsgs.isNotEmpty()) {
+                                groupedByRoom[roomId] = roomMsgs
+                                hasMoreOlderByRoom[roomId] = true
+                                perRoomRecoveredAny = true
+                            }
+                        }
                     }
                 }
 
@@ -1074,17 +1372,74 @@ object SupabaseChatService {
                     return@withContext Result.failure(Exception(bulkError ?: "Failed to load chats"))
                 }
 
-                if (groupedByRoom.isEmpty()) {
-                    return@withContext Result.success(VisibleRoomsSyncResult(emptyList(), emptyMap()))
+                val targetRoomIds = (groupedByRoom.keys + memberRoomIds).toSet()
+                if (targetRoomIds.isEmpty()) {
+                    return@withContext Result.success(
+                        VisibleRoomsSyncResult(
+                            rooms = emptyList(),
+                            messagesByRoom = emptyMap(),
+                            isIncremental = isIncremental,
+                            hiddenIds = hiddenIds,
+                            latestCursorMillis = syncStartedAtMs
+                        )
+                    )
                 }
 
-                // Optional metadata lookups for rooms & peer members (never listing strangers!)
-                val roomMeta = fetchRoomNames(groupedByRoom.keys)
-                val peerMeta = fetchPeerMetadataForRooms(groupedByRoom.keys, currentUserId, groupedByRoom)
+                // Step 2: Fetch room metadata and peer metadata in parallel (reusing selfLastReadByRoom!)
+                val roomsToInspect = if (isIncremental) groupedByRoom.keys.toSet() else targetRoomIds
+                val (roomMeta, peerMeta) = if (roomsToInspect.isEmpty()) {
+                    emptyMap<String, Pair<String?, Boolean>>() to PeerRoomsMetadata(
+                        profilesByRoom = emptyMap(),
+                        lastReadAtByRoom = emptyMap(),
+                        selfLastReadAtByRoom = memberLookup.selfLastReadByRoom
+                    )
+                } else {
+                    coroutineScope {
+                        val namesDeferred = async {
+                            SyncProfiler.measure("chat_rooms_meta") { fetchRoomNames(roomsToInspect) }
+                        }
+                        val peersDeferred = async {
+                            SyncProfiler.measure("chat_peers_and_profiles") {
+                                fetchPeerMetadataForRooms(
+                                    roomIds = roomsToInspect,
+                                    currentUserId = currentUserId,
+                                    messagesByRoom = groupedByRoom,
+                                    initialSelfLastReadByRoom = memberLookup.selfLastReadByRoom
+                                )
+                            }
+                        }
+                        namesDeferred.await() to peersDeferred.await()
+                    }
+                }
+
                 val peerInfoByRoom = peerMeta.profilesByRoom
                 val peerLastReadByRoom = peerMeta.lastReadAtByRoom
-                val selfLastReadByRoom = peerMeta.selfLastReadAtByRoom
+                val selfLastReadByRoom = memberLookup.selfLastReadByRoom + peerMeta.selfLastReadAtByRoom
                 val loadedProfileIds = peerMeta.loadedProfileIds
+
+                // On first sync, verify exact unread counts only for rooms where the lean slice may have truncated unread rows
+                val exactUnreadCountsByRoom = mutableMapOf<String, Int>()
+                if (!isIncremental && rawRecentRows.size >= FIRST_SYNC_RECENT_LIMIT) {
+                    val oldestFetchedMs = rawRecentRows.minOfOrNull { it.createdAtMillis } ?: Long.MAX_VALUE
+                    val roomsNeedingExactCount = groupedByRoom.keys.filter { rid ->
+                        val myRead = selfLastReadByRoom[rid]
+                        myRead == null || myRead < oldestFetchedMs
+                    }
+                    if (roomsNeedingExactCount.isNotEmpty()) {
+                        val countResults = SyncProfiler.measure("chat_exact_unread_counts") {
+                            coroutineScope {
+                                roomsNeedingExactCount.map { rid ->
+                                    async {
+                                        rid to fetchExactUnreadCount(rid, selfIds, selfLastReadByRoom[rid])
+                                    }
+                                }.awaitAll()
+                            }
+                        }
+                        countResults.forEach { (rid, count) ->
+                            if (count != null) exactUnreadCountsByRoom[rid] = count
+                        }
+                    }
+                }
 
                 val normalizedSelfLabels = selfLabels
                     .map { it.trim().removePrefix("@").lowercase() }
@@ -1117,23 +1472,15 @@ object SupabaseChatService {
                     val displayName = if (isGroup) {
                         safeRoomMetaName ?: peerLabel ?: "Group Chat"
                     } else {
-                        // For 1-on-1 DMs, ALWAYS prefer the other participant's name and never show self
                         peerLabel ?: safeRoomMetaName ?: "Chat"
                     }
                     val myLastReadAt = selfLastReadByRoom[roomId]
-                    val unread = computeUnreadCount(nonEmpty, selfIds, myLastReadAt)
+                    val unread = exactUnreadCountsByRoom[roomId]
+                        ?: computeUnreadCount(nonEmpty, selfIds, myLastReadAt)
                     val fallbackPeerId = peer?.id
                         ?: nonEmpty.firstOrNull {
                             it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase())
                         }?.senderId
-
-                    val previewText = when {
-                        latest.isDeleted -> "This message was deleted"
-                        latest.messageType == "VOICE" -> "🎙️ Voice message (${com.example.util.DateUtils.formatDurationSeconds(latest.voiceDurationSec)})"
-                        latest.messageType == "IMAGE" -> "📷 ${latest.body.ifBlank { "Photo" }}"
-                        latest.messageType == "FILE" -> "📎 ${latest.mediaName?.ifBlank { latest.body } ?: latest.body.ifBlank { "File" }}"
-                        else -> latest.body.ifBlank { "Message" }
-                    }
 
                     ChatRoomSummaryDto(
                         roomId = roomId,
@@ -1144,7 +1491,7 @@ object SupabaseChatService {
                         otherAvatarLoaded = peer?.id?.lowercase()?.let { loadedProfileIds.contains(it) } == true,
                         isGroup = isGroup,
                         lastMessageId = latest.id,
-                        lastMessageBody = previewText,
+                        lastMessageBody = formatMessagePreview(latest),
                         lastMessageSenderId = latest.senderId,
                         lastMessageCreatedAtMillis = latest.createdAtMillis,
                         lastMessageStatus = latest.deliveryStatus,
@@ -1154,12 +1501,21 @@ object SupabaseChatService {
                     )
                 }.sortedByDescending { it.lastMessageCreatedAtMillis }
 
+                val latestServerMs = rawRecentRows.maxOfOrNull {
+                    maxOf(it.createdAtMillis, it.editedAtMillis ?: 0L)
+                } ?: 0L
+
                 Result.success(
                     VisibleRoomsSyncResult(
                         rooms = summaries,
                         messagesByRoom = groupedByRoom,
                         peerLastReadByRoom = peerLastReadByRoom,
-                        selfLastReadByRoom = selfLastReadByRoom
+                        selfLastReadByRoom = selfLastReadByRoom,
+                        isIncremental = isIncremental,
+                        hiddenIds = hiddenIds,
+                        latestCursorMillis = maxOf(syncStartedAtMs, latestServerMs),
+                        hasMoreOlderByRoom = hasMoreOlderByRoom,
+                        exactUnreadCountsByRoom = exactUnreadCountsByRoom
                     )
                 )
             } catch (e: Exception) {
@@ -1249,14 +1605,15 @@ object SupabaseChatService {
     private fun fetchPeerMetadataForRooms(
         roomIds: Set<String>,
         currentUserId: String,
-        messagesByRoom: Map<String, List<ChatMessageRowDto>> = emptyMap()
+        messagesByRoom: Map<String, List<ChatMessageRowDto>> = emptyMap(),
+        initialSelfLastReadByRoom: Map<String, Long> = emptyMap()
     ): PeerRoomsMetadata {
-        if (roomIds.isEmpty()) return PeerRoomsMetadata(emptyMap(), emptyMap())
+        if (roomIds.isEmpty()) return PeerRoomsMetadata(emptyMap(), emptyMap(), initialSelfLastReadByRoom)
         val selfIds = collectSelfUserIds(currentUserId)
         return try {
             val peerIdByRoom = mutableMapOf<String, String>()
             val lastReadByRoom = mutableMapOf<String, Long>()
-            val selfLastReadByRoom = mutableMapOf<String, Long>()
+            val selfLastReadByRoom = initialSelfLastReadByRoom.toMutableMap()
             val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
             val (code, body) = execute(buildRequest("/rest/v1/chat_members?room_id=in.($inList)&select=*"))
             if (code in 200..299) {
@@ -1307,11 +1664,19 @@ object SupabaseChatService {
             }
 
             val peerIn = uniquePeerIds.joinToString(",") { encodeQueryValue(it) }
-            var (pCode, pBody) = execute(buildRequest("/rest/v1/chat_profiles?id=in.($peerIn)&select=*"))
-            if (pCode == 400 && pBody.contains("column", ignoreCase = true)) {
-                val alt = execute(buildRequest("/rest/v1/chat_profiles?user_id=in.($peerIn)&select=*"))
-                pCode = alt.first
-                pBody = alt.second
+            var pCode = 0
+            var pBody = ""
+            for (col in profileIdColumnOrder()) {
+                val resp = execute(buildRequest("/rest/v1/chat_profiles?$col=in.($peerIn)&select=*"))
+                pCode = resp.first
+                pBody = resp.second
+                if (pCode in 200..299) {
+                    rememberProfileIdCol(col)
+                    break
+                }
+                if (!(pCode == 400 && pBody.contains("column", ignoreCase = true))) {
+                    break
+                }
             }
             if (pCode !in 200..299) {
                 return PeerRoomsMetadata(

@@ -23,6 +23,7 @@ import com.example.data.remote.SupabaseUserTableDto
 import com.example.data.remote.SupabaseVerifyOtpRequest
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -804,20 +805,29 @@ class VibeChatRepository(
                 )
             )
             if (!response.isSuccessful || response.body() == null) {
-                val errMsg = SupabaseClientManager.parseSupabaseErrorMessage(
-                    response.errorBody()?.string(),
-                    "Google sign-in failed. Please try again."
+                val rawErrorBody = runCatching { response.errorBody()?.string().orEmpty() }.getOrDefault("").trim()
+                val parsedMsg = SupabaseClientManager.parseSupabaseErrorMessage(
+                    rawErrorBody,
+                    response.message().ifBlank { "No error message returned" }
                 )
-                return@withContext Result.failure(Exception(errMsg))
+                val rawSnippet = rawErrorBody.take(350)
+                val details = if (rawSnippet.isNotBlank() && rawSnippet != parsedMsg) {
+                    "$parsedMsg | raw: $rawSnippet"
+                } else {
+                    parsedMsg
+                }
+                return@withContext Result.failure(
+                    Exception("Supabase signInWithIdToken [HTTP ${response.code()}]: $details")
+                )
             }
 
             val auth = response.body()!!
             val accessToken = auth.accessToken?.takeIf { it.isNotBlank() }
-                ?: return@withContext Result.failure(Exception("Google sign-in did not return a session token."))
+                ?: return@withContext Result.failure(Exception("Supabase signInWithIdToken [EmptyToken]: Response did not include an access_token."))
 
             val remoteUid = auth.user?.id?.takeIf { it.isNotBlank() }
                 ?: auth.id?.takeIf { it.isNotBlank() }
-                ?: return@withContext Result.failure(Exception("Google sign-in did not return a user ID."))
+                ?: return@withContext Result.failure(Exception("Supabase signInWithIdToken [MissingUserId]: Response did not include a user ID."))
             val remoteEmail = auth.user?.email ?: auth.email ?: cleanEmail
             val userMetadata = auth.user?.userMetadata
             val remoteName = (userMetadata?.get("full_name") as? String)
@@ -869,7 +879,8 @@ class VibeChatRepository(
                 )
             )
         } catch (e: Exception) {
-            Result.failure(Exception(e.localizedMessage ?: "Google sign-in failed. Please check your connection and try again."))
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: e.localizedMessage ?: "No details"
+            Result.failure(Exception("Supabase signInWithIdToken [${e.javaClass.simpleName}]: $msg"))
         }
     }
 
@@ -2174,11 +2185,23 @@ class VibeChatRepository(
 
     // --- Supabase Chat (Exact RPC & Table Contract) Helpers ---
 
+    data class RoomSyncPageOutcome(
+        val rows: List<com.example.data.remote.ChatMessageRowDto>,
+        val hasMoreOlder: Boolean,
+        val isIncremental: Boolean,
+        val editedIds: Set<String>
+    )
+
     suspend fun syncChatRoomsFromSupabase(
         currentUserId: String,
         selfDisplayName: String = "",
-        selfUsername: String = ""
+        selfUsername: String = "",
+        context: android.content.Context? = null,
+        forceFull: Boolean = false
     ): Result<Int> = withContext(Dispatchers.IO) {
+        if (context != null) {
+            com.example.data.remote.SupabaseChatService.hydrateSchemaHints(context)
+        }
         val jwtSub = com.example.data.remote.SupabaseClientManager.currentAccessToken
             ?.let { com.example.util.GoogleAuthManager.extractClaimsFromJwt(it)?.userId }
             ?.takeIf { it.isNotBlank() }
@@ -2190,19 +2213,69 @@ class VibeChatRepository(
             .map { it.trim().removePrefix("@").lowercase() }
             .filter { it.isNotBlank() }
             .toSet()
-        val res = com.example.data.remote.SupabaseChatService.fetchVisibleRoomsWithMessages(currentUserId, selfLabels)
+
+        val lastSyncMs = if (!forceFull && context != null && currentUserId.isNotBlank()) {
+            com.example.util.SyncCursorStore.getRoomsLastSyncMillis(context, currentUserId)
+        } else null
+        val sinceIso = lastSyncMs?.let { com.example.util.SyncCursorStore.toCursorIsoWithOverlap(it) }
+
+        val res = com.example.util.SyncProfiler.measure(
+            step = if (sinceIso != null) "sync_rooms_incremental_total" else "sync_rooms_first_total"
+        ) {
+            com.example.data.remote.SupabaseChatService.fetchVisibleRoomsWithMessages(
+                currentUserId = currentUserId,
+                selfLabels = selfLabels,
+                sinceIso = sinceIso
+            )
+        }
+
         res.onSuccess { payload ->
-            val rooms = payload.rooms
-            rooms.forEach { room ->
-                if (!room.otherUserId.isNullOrBlank()) {
-                    val existingPeer = dao.getProfileById(room.otherUserId)
-                    val resolvedPeerAvatar = if (room.otherAvatarLoaded) {
-                        room.otherAvatarUrl
-                    } else {
-                        room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingPeer?.avatarUri
+            com.example.util.SyncProfiler.measure("room_db_write_batch") {
+                if (payload.hiddenIds.isNotEmpty()) {
+                    payload.hiddenIds.toList().chunked(200).forEach { chunk ->
+                        dao.deleteMessagesByIds(chunk)
                     }
-                    dao.upsertProfile(
-                        (existingPeer ?: UserProfileEntity(
+                }
+
+                val rooms = payload.rooms
+                val roomIds = rooms.map { it.roomId }
+                val existingConvsById = if (roomIds.isEmpty()) emptyMap() else {
+                    roomIds.chunked(200).flatMap { dao.getConversationsByIds(it) }.associateBy { it.id }
+                }
+
+                val allMessagesFlat = rooms.flatMap { payload.messagesByRoom[it.roomId].orEmpty() }
+                val allMsgIds = allMessagesFlat.map { it.id }.distinct()
+                val allReplyIds = allMessagesFlat.mapNotNull { it.replyTo }.distinct()
+                val profileIdsToLoad = buildSet {
+                    rooms.forEach { r -> r.otherUserId?.takeIf { it.isNotBlank() }?.let(::add) }
+                    allMessagesFlat.forEach { m -> m.senderId.takeIf { it.isNotBlank() }?.let(::add) }
+                }.toList()
+
+                val existingMsgsById = (allMsgIds + allReplyIds).distinct()
+                    .chunked(200)
+                    .flatMap { dao.getMessagesByIds(it) }
+                    .associateBy { it.id }
+                val existingProfilesById = if (profileIdsToLoad.isEmpty()) mutableMapOf() else {
+                    profileIdsToLoad.chunked(200)
+                        .flatMap { dao.getProfilesByIds(it) }
+                        .associateBy { it.id }
+                        .toMutableMap()
+                }
+
+                val profilesToUpsert = mutableListOf<UserProfileEntity>()
+                val conversationsToUpsert = mutableListOf<ConversationEntity>()
+                val messagesToUpsert = mutableListOf<MessageEntity>()
+                val readUpToUpdates = mutableListOf<Pair<String, Long>>()
+
+                rooms.forEach { room ->
+                    if (!room.otherUserId.isNullOrBlank()) {
+                        val existingPeer = existingProfilesById[room.otherUserId]
+                        val resolvedPeerAvatar = if (room.otherAvatarLoaded) {
+                            room.otherAvatarUrl
+                        } else {
+                            room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingPeer?.avatarUri
+                        }
+                        val updatedPeer = (existingPeer ?: UserProfileEntity(
                             id = room.otherUserId,
                             email = "",
                             username = room.otherUsername.orEmpty(),
@@ -2214,118 +2287,169 @@ class VibeChatRepository(
                             avatarUri = resolvedPeerAvatar,
                             isSavedContact = existingPeer?.isSavedContact ?: false
                         )
-                    )
-                }
-                val existingConv = dao.getConversationById(room.roomId)
-                val participantCsv = listOfNotNull(
-                    currentUserId.takeIf { it.isNotBlank() },
-                    jwtSub?.takeIf { it.isNotBlank() },
-                    room.otherUserId?.takeIf { it.isNotBlank() }
-                ).distinctBy { it.lowercase() }.joinToString(",")
-                val existingIsSelfNamed = existingConv != null && !room.isGroup &&
-                    selfLabels.contains(existingConv.name.trim().removePrefix("@").lowercase())
-                val resolvedName = room.name
-                    .takeIf {
-                        it.isNotBlank() &&
-                            !it.equals("Chat", ignoreCase = true) &&
-                            (room.isGroup || !selfLabels.contains(it.trim().removePrefix("@").lowercase()))
-                    }
-                    ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
-                    ?: room.otherUsername?.takeIf { it.isNotBlank() }
-                    ?: "Chat"
-                val safeLastMessageText = room.lastMessageBody.ifBlank { "Message" }
-                val resolvedConvAvatar = if (!room.isGroup && room.otherAvatarLoaded) {
-                    room.otherAvatarUrl
-                } else {
-                    room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri
-                }
-                val roomMessages = payload.messagesByRoom[room.roomId].orEmpty()
-                val serverSelfReadAt = payload.selfLastReadByRoom[room.roomId] ?: room.myLastReadAtMillis
-                val localSelfReadAt = latestSelfLastReadByRoom[room.roomId]
-                val effectiveSelfReadAt = listOfNotNull(serverSelfReadAt, localSelfReadAt).maxOrNull()
-                if (effectiveSelfReadAt != null) {
-                    recordSelfReadTimestamp(room.roomId, effectiveSelfReadAt)
-                }
-                val computedUnread = if (roomMessages.isNotEmpty()) {
-                    com.example.data.remote.SupabaseChatService.computeUnreadCount(
-                        messages = roomMessages,
-                        selfIds = selfIds,
-                        myLastReadAtMillis = effectiveSelfReadAt
-                    )
-                } else {
-                    room.unreadCount
-                }
-                dao.upsertConversation(
-                    (existingConv ?: ConversationEntity(
-                        id = room.roomId,
-                        name = resolvedName,
-                        isGroup = room.isGroup,
-                        avatarColor = "#0066E6",
-                        avatarUri = resolvedConvAvatar,
-                        participantIdsCsv = participantCsv
-                    )).copy(
-                        name = resolvedName,
-                        isGroup = room.isGroup,
-                        avatarColor = if (existingConv == null || existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
-                        avatarUri = resolvedConvAvatar,
-                        participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
-                        lastMessageText = safeLastMessageText,
-                        lastMessageTimestamp = room.lastMessageCreatedAtMillis,
-                        unreadCount = computedUnread
-                    )
-                )
-
-                // Persist fetched messages for this room immediately so incoming messages are ready before opening
-                if (roomMessages.isNotEmpty()) {
-                    val memberLastReadAt = payload.peerLastReadByRoom[room.roomId]
-                    val latestPeerMsgAt = if (!room.isGroup) {
-                        roomMessages
-                            .filter { it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase()) }
-                            .maxOfOrNull { it.createdAtMillis }
-                    } else null
-                    val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
-
-                    val msgById = roomMessages.associateBy { it.id }
-                    val entities = roomMessages.map { dto ->
-                        val isMine = selfIds.contains(dto.senderId.trim().lowercase())
-                        val existingMsg = dao.getMessageById(dto.id)
-                        val senderProfile = dao.getProfileById(dto.senderId)
-                        val replyTarget = dto.replyTo?.let { msgById[it] }
-                        val replyLocal = if (replyTarget == null) dto.replyTo?.let { dao.getMessageById(it) } else null
-                        val inferredRead = isMine && effectivePeerReadAt != null && dto.createdAtMillis <= effectivePeerReadAt
-                        val mergedStatus = mergeDeliveryStatus(
-                            existingMsg?.deliveryStatus,
-                            if (inferredRead) "READ" else dto.deliveryStatus
-                        )
-                        MessageEntity(
-                            id = dto.id,
-                            conversationId = dto.roomId,
-                            senderId = dto.senderId,
-                            senderName = if (isMine) "You" else (senderProfile?.displayName?.ifBlank { senderProfile.username } ?: resolvedName),
-                            senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
-                            content = dto.body,
-                            messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
-                            mediaUri = when {
-                                dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
-                                (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
-                                else -> existingMsg?.mediaUri
-                            },
-                            voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
-                            waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
-                            replyToMessageId = dto.replyTo,
-                            replyToSenderName = replyLocal?.senderName ?: replyTarget?.let {
-                                if (selfIds.contains(it.senderId.trim().lowercase())) "You" else resolvedName
-                            },
-                            replyToPreview = replyTarget?.body ?: replyLocal?.content,
-                            deliveryStatus = mergedStatus,
-                            createdAtMillis = dto.createdAtMillis
-                        )
-                    }
-                    dao.upsertMessages(entities)
-                    if (effectivePeerReadAt != null) {
-                        selfIds.forEach { uid ->
-                            dao.markOutgoingMessagesAsReadUpTo(room.roomId, uid, effectivePeerReadAt)
+                        if (updatedPeer != existingPeer) {
+                            profilesToUpsert.add(updatedPeer)
+                            existingProfilesById[updatedPeer.id] = updatedPeer
                         }
+                    }
+
+                    val existingConv = existingConvsById[room.roomId]
+                    val participantCsv = listOfNotNull(
+                        currentUserId.takeIf { it.isNotBlank() },
+                        jwtSub?.takeIf { it.isNotBlank() },
+                        room.otherUserId?.takeIf { it.isNotBlank() }
+                    ).distinctBy { it.lowercase() }.joinToString(",")
+                    val existingIsSelfNamed = existingConv != null && !room.isGroup &&
+                        selfLabels.contains(existingConv.name.trim().removePrefix("@").lowercase())
+                    val resolvedName = room.name
+                        .takeIf {
+                            it.isNotBlank() &&
+                                !it.equals("Chat", ignoreCase = true) &&
+                                (room.isGroup || !selfLabels.contains(it.trim().removePrefix("@").lowercase()))
+                        }
+                        ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
+                        ?: room.otherUsername?.takeIf { it.isNotBlank() }
+                        ?: "Chat"
+                    val resolvedConvAvatar = if (!room.isGroup && room.otherAvatarLoaded) {
+                        room.otherAvatarUrl
+                    } else {
+                        room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri
+                    }
+
+                    val roomMessages = payload.messagesByRoom[room.roomId].orEmpty()
+                    val serverSelfReadAt = payload.selfLastReadByRoom[room.roomId] ?: room.myLastReadAtMillis
+                    val localSelfReadAt = latestSelfLastReadByRoom[room.roomId]
+                    val effectiveSelfReadAt = listOfNotNull(serverSelfReadAt, localSelfReadAt).maxOrNull()
+                    if (effectiveSelfReadAt != null) {
+                        recordSelfReadTimestamp(room.roomId, effectiveSelfReadAt)
+                    }
+
+                    // Batch map messages for this room before computing final preview/unread
+                    if (roomMessages.isNotEmpty()) {
+                        val memberLastReadAt = payload.peerLastReadByRoom[room.roomId]
+                        val latestPeerMsgAt = if (!room.isGroup) {
+                            roomMessages
+                                .filter { it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase()) }
+                                .maxOfOrNull { it.createdAtMillis }
+                        } else null
+                        val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
+
+                        val msgById = roomMessages.associateBy { it.id }
+                        roomMessages.forEach { dto ->
+                            val isMine = selfIds.contains(dto.senderId.trim().lowercase())
+                            val existingMsg = existingMsgsById[dto.id]
+                            val senderProfile = existingProfilesById[dto.senderId]
+                            val replyTarget = dto.replyTo?.let { msgById[it] }
+                            val replyLocal = if (replyTarget == null) dto.replyTo?.let { existingMsgsById[it] } else null
+                            val inferredRead = isMine && effectivePeerReadAt != null && dto.createdAtMillis <= effectivePeerReadAt
+                            val mergedStatus = mergeDeliveryStatus(
+                                existingMsg?.deliveryStatus,
+                                if (inferredRead) "READ" else dto.deliveryStatus
+                            )
+                            messagesToUpsert.add(
+                                MessageEntity(
+                                    id = dto.id,
+                                    conversationId = dto.roomId,
+                                    senderId = dto.senderId,
+                                    senderName = if (isMine) "You" else (senderProfile?.displayName?.ifBlank { senderProfile.username } ?: resolvedName),
+                                    senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
+                                    content = dto.body,
+                                    messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
+                                    mediaUri = when {
+                                        dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
+                                        (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
+                                        else -> existingMsg?.mediaUri
+                                    },
+                                    voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
+                                    waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
+                                    replyToMessageId = dto.replyTo,
+                                    replyToSenderName = replyLocal?.senderName ?: replyTarget?.let {
+                                        if (selfIds.contains(it.senderId.trim().lowercase())) "You" else resolvedName
+                                    },
+                                    replyToPreview = replyTarget?.body ?: replyLocal?.content,
+                                    deliveryStatus = mergedStatus,
+                                    createdAtMillis = dto.createdAtMillis
+                                )
+                            )
+                        }
+                        if (effectivePeerReadAt != null) {
+                            readUpToUpdates.add(room.roomId to effectivePeerReadAt)
+                        }
+                    }
+
+                    // Keep the newest preview across incremental edits/deletes vs existing cached conversation
+                    val isOlderEdit = payload.isIncremental &&
+                        existingConv != null &&
+                        room.lastMessageCreatedAtMillis < existingConv.lastMessageTimestamp
+                    val finalLastText = if (isOlderEdit) existingConv!!.lastMessageText else room.lastMessageBody.ifBlank { "Message" }
+                    val finalLastTs = if (isOlderEdit) existingConv!!.lastMessageTimestamp else room.lastMessageCreatedAtMillis
+
+                    val exactUnread = payload.exactUnreadCountsByRoom[room.roomId]
+                    val computedUnread = when {
+                        exactUnread != null -> exactUnread
+                        !payload.isIncremental && roomMessages.isNotEmpty() -> {
+                            com.example.data.remote.SupabaseChatService.computeUnreadCount(
+                                messages = roomMessages,
+                                selfIds = selfIds,
+                                myLastReadAtMillis = effectiveSelfReadAt
+                            )
+                        }
+                        else -> room.unreadCount
+                    }
+
+                    conversationsToUpsert.add(
+                        (existingConv ?: ConversationEntity(
+                            id = room.roomId,
+                            name = resolvedName,
+                            isGroup = room.isGroup,
+                            avatarColor = "#0066E6",
+                            avatarUri = resolvedConvAvatar,
+                            participantIdsCsv = participantCsv
+                        )).copy(
+                            name = resolvedName,
+                            isGroup = room.isGroup,
+                            avatarColor = if (existingConv == null || existingConv.avatarColor == "#00A859") "#0066E6" else existingConv.avatarColor,
+                            avatarUri = resolvedConvAvatar,
+                            participantIdsCsv = participantCsv.ifBlank { existingConv?.participantIdsCsv.orEmpty() },
+                            lastMessageText = finalLastText,
+                            lastMessageTimestamp = finalLastTs,
+                            unreadCount = computedUnread
+                        )
+                    )
+                }
+
+                if (profilesToUpsert.isNotEmpty()) {
+                    dao.upsertProfiles(profilesToUpsert)
+                }
+                if (conversationsToUpsert.isNotEmpty()) {
+                    dao.upsertConversations(conversationsToUpsert)
+                }
+                if (messagesToUpsert.isNotEmpty()) {
+                    dao.upsertMessages(messagesToUpsert)
+                }
+                readUpToUpdates.forEach { (rid, peerReadAt) ->
+                    selfIds.forEach { uid ->
+                        dao.markOutgoingMessagesAsReadUpTo(rid, uid, peerReadAt)
+                    }
+                }
+
+                // After incremental updates/deletes, recompute unread count from full local Room state
+                if (payload.isIncremental && rooms.isNotEmpty()) {
+                    rooms.forEach { room ->
+                        recomputeUnreadCountForRoom(room.roomId, selfIds)
+                    }
+                }
+
+                if (context != null && currentUserId.isNotBlank()) {
+                    payload.hasMoreOlderByRoom.forEach { (rid, hasMore) ->
+                        com.example.util.SyncCursorStore.setRoomHasMoreOlder(context, currentUserId, rid, hasMore)
+                    }
+                    if (payload.latestCursorMillis > 0L) {
+                        com.example.util.SyncCursorStore.setRoomsLastSyncMillis(
+                            context,
+                            currentUserId,
+                            payload.latestCursorMillis
+                        )
                     }
                 }
             }
@@ -2333,71 +2457,195 @@ class VibeChatRepository(
         res.map { it.rooms.size }
     }
 
-    suspend fun clearCachedChatsForSignOut() = withContext(Dispatchers.IO) {
-        latestSelfLastReadByRoom.clear()
-        dao.clearAllMessages()
-        dao.clearAllConversations()
-        dao.clearAllStatuses()
-        dao.clearAllProfiles()
+    suspend fun clearCachedChatsForSignOut(context: android.content.Context? = null, userId: String? = null) =
+        withContext(Dispatchers.IO) {
+            latestSelfLastReadByRoom.clear()
+            if (context != null) {
+                com.example.util.SyncCursorStore.clearForUser(context, userId)
+            }
+            dao.clearAllMessages()
+            dao.clearAllConversations()
+            dao.clearAllStatuses()
+            dao.clearAllProfiles()
+        }
+
+    private suspend fun persistFetchedRoomMessages(
+        roomId: String,
+        currentUserId: String,
+        rows: List<com.example.data.remote.ChatMessageRowDto>,
+        memberLastReadAt: Long?
+    ): Set<String> {
+        if (rows.isEmpty()) return emptySet()
+        val conv = dao.getConversationById(roomId)
+        val isGroup = conv?.isGroup == true
+        val latestPeerMsgAt = if (!isGroup) {
+            rows.filter { it.senderId.isNotBlank() && !it.senderId.equals(currentUserId, ignoreCase = true) }
+                .maxOfOrNull { it.createdAtMillis }
+        } else null
+        val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
+
+        val msgIds = rows.map { it.id }.distinct()
+        val replyIds = rows.mapNotNull { it.replyTo }.distinct()
+        val senderIds = rows.map { it.senderId }.filter { it.isNotBlank() }.distinct()
+        val existingMsgsById = (msgIds + replyIds).distinct()
+            .chunked(200)
+            .flatMap { dao.getMessagesByIds(it) }
+            .associateBy { it.id }
+        val senderProfilesById = if (senderIds.isEmpty()) emptyMap() else {
+            senderIds.chunked(200)
+                .flatMap { dao.getProfilesByIds(it) }
+                .associateBy { it.id }
+        }
+        val rowById = rows.associateBy { it.id }
+
+        val editedIds = mutableSetOf<String>()
+        val entities = rows.map { dto ->
+            if (dto.isEdited) editedIds.add(dto.id)
+            val isMine = dto.senderId.equals(currentUserId, ignoreCase = true)
+            val existingMsg = existingMsgsById[dto.id]
+            val senderProfile = senderProfilesById[dto.senderId]
+            val replyLocal = dto.replyTo?.let { existingMsgsById[it] }
+            val replyRemote = if (replyLocal == null) dto.replyTo?.let { rowById[it] } else null
+            val inferredRead = isMine && effectivePeerReadAt != null && dto.createdAtMillis <= effectivePeerReadAt
+            val mergedStatus = mergeDeliveryStatus(
+                existingMsg?.deliveryStatus,
+                if (inferredRead) "READ" else dto.deliveryStatus
+            )
+            MessageEntity(
+                id = dto.id,
+                conversationId = dto.roomId,
+                senderId = dto.senderId,
+                senderName = if (isMine) "You" else (senderProfile?.displayName ?: "User"),
+                senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
+                content = dto.body,
+                messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
+                mediaUri = when {
+                    dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
+                    (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
+                    else -> existingMsg?.mediaUri
+                },
+                voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
+                waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
+                replyToMessageId = dto.replyTo,
+                replyToSenderName = replyLocal?.senderName ?: replyRemote?.let {
+                    if (it.senderId.equals(currentUserId, ignoreCase = true)) "You" else "User"
+                },
+                replyToPreview = replyLocal?.content ?: replyRemote?.body,
+                deliveryStatus = mergedStatus,
+                createdAtMillis = dto.createdAtMillis
+            )
+        }
+        dao.upsertMessages(entities)
+        if (effectivePeerReadAt != null) {
+            dao.markOutgoingMessagesAsReadUpTo(roomId, currentUserId, effectivePeerReadAt)
+        }
+        refreshConversationPreview(roomId)
+        return editedIds
+    }
+
+    suspend fun syncChatMessagesPageForRoom(
+        roomId: String,
+        currentUserId: String,
+        context: android.content.Context? = null,
+        pageSize: Int = com.example.data.remote.SupabaseChatService.DEFAULT_ROOM_PAGE_SIZE,
+        forceFull: Boolean = false
+    ): Result<RoomSyncPageOutcome> = withContext(Dispatchers.IO) {
+        if (context != null) {
+            com.example.data.remote.SupabaseChatService.hydrateSchemaHints(context)
+        }
+        val lastRoomSyncMs = if (!forceFull && context != null && currentUserId.isNotBlank()) {
+            com.example.util.SyncCursorStore.getRoomLastSyncMillis(context, currentUserId, roomId)
+        } else null
+        val sinceIso = lastRoomSyncMs?.let { com.example.util.SyncCursorStore.toCursorIsoWithOverlap(it) }
+        val isIncremental = !sinceIso.isNullOrBlank()
+        val syncStartedMs = System.currentTimeMillis()
+
+        val (res, memberLastReadAt) = kotlinx.coroutines.coroutineScope {
+            val msgsDeferred = async {
+                com.example.util.SyncProfiler.measure(
+                    if (isIncremental) "open_room_messages_delta" else "open_room_messages_recent"
+                ) {
+                    com.example.data.remote.SupabaseChatService.fetchRoomMessages(
+                        roomId = roomId,
+                        limit = pageSize,
+                        sinceIso = sinceIso
+                    )
+                }
+            }
+            val readDeferred = async {
+                com.example.util.SyncProfiler.measure("open_room_peer_read") {
+                    com.example.data.remote.SupabaseChatService.fetchPeerLastReadAt(roomId, currentUserId)
+                }
+            }
+            msgsDeferred.await() to readDeferred.await()
+        }
+
+        res.map { rows ->
+            val editedIds = persistFetchedRoomMessages(roomId, currentUserId, rows, memberLastReadAt)
+            val hasMoreOlder = if (isIncremental) {
+                if (context != null && currentUserId.isNotBlank()) {
+                    com.example.util.SyncCursorStore.getRoomHasMoreOlder(context, currentUserId, roomId)
+                } else false
+            } else {
+                rows.size >= pageSize
+            }
+            if (context != null && currentUserId.isNotBlank()) {
+                val maxRowMs = rows.maxOfOrNull { maxOf(it.createdAtMillis, it.editedAtMillis ?: 0L) } ?: 0L
+                com.example.util.SyncCursorStore.setRoomLastSyncMillis(
+                    context,
+                    currentUserId,
+                    roomId,
+                    maxOf(syncStartedMs, maxRowMs)
+                )
+                if (!isIncremental) {
+                    com.example.util.SyncCursorStore.setRoomHasMoreOlder(context, currentUserId, roomId, hasMoreOlder)
+                }
+            }
+            RoomSyncPageOutcome(
+                rows = rows,
+                hasMoreOlder = hasMoreOlder,
+                isIncremental = isIncremental,
+                editedIds = editedIds
+            )
+        }
+    }
+
+    suspend fun loadOlderMessagesForRoom(
+        roomId: String,
+        currentUserId: String,
+        context: android.content.Context? = null,
+        pageSize: Int = com.example.data.remote.SupabaseChatService.DEFAULT_ROOM_PAGE_SIZE
+    ): Result<RoomSyncPageOutcome> = withContext(Dispatchers.IO) {
+        val oldest = dao.getOldestMessageForConversation(roomId)
+            ?: return@withContext Result.success(RoomSyncPageOutcome(emptyList(), hasMoreOlder = false, isIncremental = false, editedIds = emptySet()))
+        val beforeIso = java.time.Instant.ofEpochMilli(oldest.createdAtMillis).toString()
+        val res = com.example.util.SyncProfiler.measure("load_older_messages") {
+            com.example.data.remote.SupabaseChatService.fetchOlderRoomMessages(
+                roomId = roomId,
+                beforeIso = beforeIso,
+                limit = pageSize
+            )
+        }
+        res.map { rows ->
+            val editedIds = persistFetchedRoomMessages(roomId, currentUserId, rows, memberLastReadAt = null)
+            val hasMoreOlder = rows.size >= pageSize
+            if (context != null && currentUserId.isNotBlank()) {
+                com.example.util.SyncCursorStore.setRoomHasMoreOlder(context, currentUserId, roomId, hasMoreOlder)
+            }
+            RoomSyncPageOutcome(
+                rows = rows,
+                hasMoreOlder = hasMoreOlder,
+                isIncremental = false,
+                editedIds = editedIds
+            )
+        }
     }
 
     suspend fun syncChatMessagesForRoom(
         roomId: String,
         currentUserId: String
-    ): Result<List<com.example.data.remote.ChatMessageRowDto>> = withContext(Dispatchers.IO) {
-        val res = com.example.data.remote.SupabaseChatService.fetchRoomMessages(roomId)
-        res.onSuccess { rows ->
-            val conv = dao.getConversationById(roomId)
-            val isGroup = conv?.isGroup == true
-            val memberLastReadAt = com.example.data.remote.SupabaseChatService.fetchPeerLastReadAt(roomId, currentUserId)
-            val latestPeerMsgAt = if (!isGroup) {
-                rows.filter { it.senderId.isNotBlank() && !it.senderId.equals(currentUserId, ignoreCase = true) }
-                    .maxOfOrNull { it.createdAtMillis }
-            } else null
-            val effectivePeerReadAt = listOfNotNull(memberLastReadAt, latestPeerMsgAt).maxOrNull()
-
-            val entities = rows.map { dto ->
-                val isMine = dto.senderId.equals(currentUserId, ignoreCase = true)
-                val existingMsg = dao.getMessageById(dto.id)
-                val senderProfile = dao.getProfileById(dto.senderId)
-                val replyTarget = dto.replyTo?.let { dao.getMessageById(it) }
-                val inferredRead = isMine && effectivePeerReadAt != null && dto.createdAtMillis <= effectivePeerReadAt
-                val mergedStatus = mergeDeliveryStatus(
-                    existingMsg?.deliveryStatus,
-                    if (inferredRead) "READ" else dto.deliveryStatus
-                )
-                MessageEntity(
-                    id = dto.id,
-                    conversationId = dto.roomId,
-                    senderId = dto.senderId,
-                    senderName = if (isMine) "You" else (senderProfile?.displayName ?: "User"),
-                    senderAvatarColor = senderProfile?.avatarColor?.takeIf { it != "#00A859" } ?: "#0066E6",
-                    content = dto.body,
-                    messageType = if (dto.isDeleted) "DELETED" else dto.messageType,
-                    mediaUri = when {
-                        dto.messageType == "VOICE" && !dto.audioPath.isNullOrBlank() -> dto.audioPath
-                        (dto.messageType == "IMAGE" || dto.messageType == "FILE") && !dto.mediaPath.isNullOrBlank() -> dto.mediaPath
-                        else -> existingMsg?.mediaUri
-                    },
-                    voiceDurationSec = if (dto.voiceDurationSec > 0) dto.voiceDurationSec else (existingMsg?.voiceDurationSec ?: 0),
-                    waveformCsv = dto.waveformCsv.ifBlank { existingMsg?.waveformCsv.orEmpty() },
-                    replyToMessageId = dto.replyTo,
-                    replyToSenderName = replyTarget?.senderName,
-                    replyToPreview = replyTarget?.content,
-                    deliveryStatus = mergedStatus,
-                    createdAtMillis = dto.createdAtMillis
-                )
-            }
-            if (entities.isNotEmpty()) {
-                dao.upsertMessages(entities)
-            }
-            if (effectivePeerReadAt != null) {
-                dao.markOutgoingMessagesAsReadUpTo(roomId, currentUserId, effectivePeerReadAt)
-            }
-            refreshConversationPreview(roomId)
-        }
-        res
-    }
+    ): Result<List<com.example.data.remote.ChatMessageRowDto>> =
+        syncChatMessagesPageForRoom(roomId, currentUserId).map { it.rows }
 
     suspend fun ensureRoomPlaceholder(
         roomId: String,

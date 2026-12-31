@@ -74,9 +74,19 @@ import com.example.ui.components.SupabaseConnectionBadge
 import com.example.ui.components.VibeAvatar
 import com.example.ui.components.VibeChatInlineHeaderLogo
 import com.example.ui.components.VibeMainScreenBackdrop
+import androidx.compose.material.icons.filled.CallMade
+import androidx.compose.material.icons.filled.CallMissed
+import androidx.compose.material.icons.filled.CallReceived
+import androidx.compose.material.icons.filled.Videocam
+import com.example.data.remote.CallRowDto
 import com.example.ui.theme.VibeBlue
 import com.example.ui.viewmodel.ChatFilterType
+import com.example.util.CallDirection
+import com.example.util.CallHistoryHelper
 import com.example.util.DateUtils
+import com.example.util.EffectiveCallStatus
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -92,6 +102,7 @@ fun ChatsTabScreen(
     isStartingExactChat: Boolean = false,
     onlineUserIds: Set<String> = emptySet(),
     latestMessageStatuses: Map<String, LatestMessageStatus> = emptyMap(),
+    callHistory: List<CallRowDto> = emptyList(),
     onSearchExactUser: (String) -> Unit = {},
     onStartChatByExactUsername: (String) -> Unit = {},
     onSearchQueryChange: (String) -> Unit,
@@ -114,6 +125,15 @@ fun ChatsTabScreen(
             .map { it.trim().lowercase() }
             .filter { it.isNotBlank() }
             .toSet()
+    }
+    var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(callHistory) {
+        while (true) {
+            val currentNow = System.currentTimeMillis()
+            nowMillis = currentNow
+            val nextDelay = CallHistoryHelper.nextRingingExpiryDelayMillis(callHistory, currentNow) ?: break
+            delay(nextDelay)
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -388,6 +408,31 @@ fun ChatsTabScreen(
                             .takeIf { it != "#00A859" } ?: "#0066E6"
                         val itemAvatarUri = if (conv.isGroup) conv.avatarUri else (otherContact?.avatarUri ?: conv.avatarUri)
                         val isPeerOnline = (otherId != null && onlineUserIds.contains(otherId)) || (otherContact?.isOnline == true)
+                        val isSelfConv = conv.id.startsWith("conv_self_") || conv.name.endsWith("(You)")
+                        val peerCallIds = remember(conv.id, conv.participantIdsCsv, otherId, otherContact?.id, selfTokens) {
+                            if (conv.isGroup || isSelfConv) emptySet()
+                            else buildSet {
+                                otherId?.trim()?.lowercase()?.takeIf { it.isNotBlank() && !selfTokens.contains(it) }?.let(::add)
+                                otherContact?.id?.trim()?.lowercase()?.takeIf { it.isNotBlank() && !selfTokens.contains(it) }?.let(::add)
+                                conv.participantIds().forEach { pid ->
+                                    val clean = pid.trim().lowercase()
+                                    if (clean.isNotBlank() && !selfTokens.contains(clean)) add(clean)
+                                }
+                            }
+                        }
+                        val latestCall = remember(callHistory, selfTokens, peerCallIds, nowMillis) {
+                            if (peerCallIds.isEmpty()) null
+                            else CallHistoryHelper.latestCallForPeer(callHistory, selfTokens, peerCallIds, nowMillis)
+                        }
+                        val showCallAsLatest = latestCall != null && (
+                            conv.lastMessageText.isBlank() ||
+                                latestCall.timestampMillis >= conv.lastMessageTimestamp
+                            )
+                        val rowTimestamp = if (showCallAsLatest && latestCall != null) {
+                            latestCall.timestampMillis
+                        } else {
+                            conv.lastMessageTimestamp
+                        }
 
                         Card(
                             modifier = Modifier
@@ -484,7 +529,7 @@ fun ChatsTabScreen(
                                         Spacer(modifier = Modifier.width(8.dp))
 
                                         Text(
-                                            text = DateUtils.formatRelativeTime(conv.lastMessageTimestamp),
+                                            text = DateUtils.formatRelativeTime(rowTimestamp),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (conv.unreadCount > 0) VibeBlue else MaterialTheme.colorScheme.onSurfaceVariant,
                                             fontWeight = if (conv.unreadCount > 0) FontWeight.Bold else FontWeight.Medium,
@@ -504,19 +549,62 @@ fun ChatsTabScreen(
                                         } else {
                                             conv.lastMessageText
                                         }
-                                        Text(
-                                            text = preview,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = if (conv.unreadCount > 0) {
+                                        if (showCallAsLatest && latestCall != null) {
+                                            val callTint = if (latestCall.isErrorStyle) {
+                                                MaterialTheme.colorScheme.error
+                                            } else if (conv.unreadCount > 0) {
                                                 MaterialTheme.colorScheme.onSurface
                                             } else {
                                                 MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            fontWeight = if (conv.unreadCount > 0) FontWeight.Medium else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                            }
+                                            val callIcon = when {
+                                                latestCall.direction == CallDirection.INCOMING &&
+                                                    latestCall.effectiveStatus == EffectiveCallStatus.MISSED -> Icons.Default.CallMissed
+                                                latestCall.isVideo -> Icons.Default.Videocam
+                                                latestCall.direction == CallDirection.OUTGOING -> Icons.Default.CallMade
+                                                else -> Icons.Default.CallReceived
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("conversation_call_preview_${conv.id}"),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = callIcon,
+                                                    contentDescription = null,
+                                                    tint = callTint,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = latestCall.chatListPreview,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = callTint,
+                                                    fontWeight = if (latestCall.isErrorStyle || conv.unreadCount > 0) {
+                                                        FontWeight.Medium
+                                                    } else {
+                                                        FontWeight.Normal
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        } else {
+                                            Text(
+                                                text = preview,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (conv.unreadCount > 0) {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                fontWeight = if (conv.unreadCount > 0) FontWeight.Medium else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
 
                                         Spacer(modifier = Modifier.width(8.dp))
 
@@ -535,7 +623,7 @@ fun ChatsTabScreen(
                                                     fontWeight = FontWeight.Bold
                                                 )
                                             }
-                                        } else if (preview.isNotBlank()) {
+                                        } else if (!showCallAsLatest && preview.isNotBlank()) {
                                             val latestStatus = latestMessageStatuses[conv.id]
                                             val isLastOutgoing = latestStatus != null &&
                                                 selfTokens.contains(latestStatus.senderId.trim().lowercase())
