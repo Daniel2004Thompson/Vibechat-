@@ -67,4 +67,11 @@ object DateUtils {
         val secs = seconds % 60
         return String.format(Locale.getDefault(), "%d:%02d", mins, secs)
     }
+
+    fun formatRecordingTimer(seconds: Int): String {
+        val safe = seconds.coerceAtLeast(0)
+        val mins = safe / 60
+        val secs = safe % 60
+        return String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
 }

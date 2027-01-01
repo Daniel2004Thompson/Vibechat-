@@ -215,6 +215,7 @@ private fun VibeChatMainContent() {
     val activeMessages by viewModel.activeConversationMessages.collectAsStateWithLifecycle()
     val replyingToMessage by viewModel.replyingToMessage.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerNotification.collectAsStateWithLifecycle()
+    val loginNotice by viewModel.loginNotice.collectAsStateWithLifecycle()
     val googleAuthError by viewModel.googleAuthError.collectAsStateWithLifecycle()
     val uploadingMediaItems by viewModel.uploadingMediaItems.collectAsStateWithLifecycle()
     val failedMediaSends by viewModel.failedMediaSends.collectAsStateWithLifecycle()
@@ -341,6 +342,7 @@ private fun VibeChatMainContent() {
                     },
                     googleAuthError = googleAuthError,
                     onSetGoogleAuthError = viewModel::setGoogleAuthError,
+                    loginNotice = loginNotice,
                     onShowMessage = viewModel::showBanner
                 )
             } else {

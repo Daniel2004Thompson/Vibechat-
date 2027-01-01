@@ -12,10 +12,12 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.UserProfileEntity
 import com.example.data.remote.CallRowDto
 import com.example.data.remote.SupabaseCallService
+import com.example.ui.screens.CallPhase
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsTabScreen
 import com.example.ui.theme.VibeChatTheme
 import com.example.ui.viewmodel.ChatFilterType
+import com.example.ui.viewmodel.VibeChatViewModel
 import com.example.util.CallDirection
 import com.example.util.CallHistoryCache
 import com.example.util.CallHistoryHelper
@@ -308,5 +310,20 @@ class CallHistoryTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("conversation_call_preview_room-1", useUnmergedTree = true).assertExists()
         composeTestRule.onNodeWithText("Missed video call", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `caller sees No answer instead of Missed call and receiver still sees Missed call`() {
+        assertEquals("No answer", VibeChatViewModel.resolveMissedCallScreenNote(isCaller = true))
+        assertEquals("Missed call", VibeChatViewModel.resolveMissedCallScreenNote(isCaller = false))
+    }
+
+    @Test
+    fun `late Realtime updates are ignored after call screen is already ended`() {
+        assertTrue(VibeChatViewModel.shouldIgnoreCallUpdate("call-1", CallPhase.ENDED, "call-1"))
+        assertTrue(VibeChatViewModel.shouldIgnoreCallUpdate("call-1", CallPhase.IDLE, "call-1"))
+        assertTrue(VibeChatViewModel.shouldIgnoreCallUpdate("call-1", CallPhase.OUTGOING_RINGING, "call-2"))
+        assertFalse(VibeChatViewModel.shouldIgnoreCallUpdate("call-1", CallPhase.OUTGOING_RINGING, "call-1"))
+        assertFalse(VibeChatViewModel.shouldIgnoreCallUpdate("call-1", CallPhase.CONNECTED, "call-1"))
     }
 }

@@ -31,7 +31,7 @@ class SplashStartupTest {
         val context: Context = ApplicationProvider.getApplicationContext()
         assertNotNull(ContextCompat.getDrawable(context, R.drawable.splash_launch_background))
         assertNotNull(ContextCompat.getDrawable(context, R.drawable.vibechat_splash_logo))
-        assertNotNull(ContextCompat.getDrawable(context, R.drawable.vibechat_splash_mark_v31))
+        assertNotNull(ContextCompat.getDrawable(context, R.drawable.ic_splash_empty))
     }
 
     @Test

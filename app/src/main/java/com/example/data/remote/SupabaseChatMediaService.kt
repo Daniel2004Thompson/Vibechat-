@@ -37,6 +37,7 @@ object SupabaseChatMediaService {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .addInterceptor(SupabaseSessionManager.tokenRefreshInterceptor)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(90, TimeUnit.SECONDS)

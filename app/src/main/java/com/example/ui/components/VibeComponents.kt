@@ -318,24 +318,29 @@ fun VoiceWaveformPlayer(
                         }
                     }
                 },
-                modifier = Modifier
-                    .size(48.dp)
-                    .padding(4.dp)
-                    .clip(CircleShape)
-                    .background(activeBarColor.copy(alpha = 0.14f))
+                modifier = Modifier.size(48.dp)
             ) {
-                if (isLoadingAudio) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = activeBarColor
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
-                        tint = activeBarColor
-                    )
+                Surface(
+                    modifier = Modifier.size(40.dp),
+                    shape = CircleShape,
+                    color = activeBarColor
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isLoadingAudio) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause voice note" else "Play voice note",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -417,71 +422,6 @@ fun VoiceWaveformPlayer(
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(start = 12.dp, bottom = 2.dp)
             )
-        }
-    }
-}
-
-@Composable
-fun LiveRecordingWaveform(
-    durationSec: Int,
-    currentAmplitude: Float,
-    isPaused: Boolean = false,
-    modifier: Modifier = Modifier
-) {
-    val infiniteTransition = rememberInfiniteTransition(label = "rec_pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(550, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse_dot"
-    )
-
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(10.dp)
-                .clip(CircleShape)
-                .background(
-                    if (isPaused) Color(0xFFF59E0B)
-                    else Color(0xFFF43F5E).copy(alpha = pulseAlpha)
-                )
-        )
-        Text(
-            text = if (isPaused) "${DateUtils.formatDurationSeconds(durationSec)} Paused" else DateUtils.formatDurationSeconds(durationSec),
-            style = MaterialTheme.typography.titleSmall,
-            color = if (isPaused) Color(0xFFD97706) else Color(0xFFF43F5E),
-            fontWeight = FontWeight.Bold
-        )
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .height(24.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            for (i in 0 until 14) {
-                val factor = if (isPaused) {
-                    0.22f
-                } else {
-                    ((kotlin.math.sin((i + durationSec) * 0.9) * 0.35 + 0.65) * currentAmplitude)
-                        .toFloat()
-                        .coerceIn(0.2f, 1f)
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height((factor * 22f).dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(if (isPaused) VibeBlue.copy(alpha = 0.4f) else VibeBlue)
-                )
-            }
         }
     }
 }

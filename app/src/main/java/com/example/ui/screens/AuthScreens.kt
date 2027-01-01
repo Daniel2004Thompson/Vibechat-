@@ -122,6 +122,7 @@ fun AuthFlowScreen(
     onVerifyPasswordReset: (String, String, String) -> Unit = { _, _, _ -> },
     googleAuthError: String? = null,
     onSetGoogleAuthError: (String?) -> Unit = {},
+    loginNotice: String? = null,
     onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -217,6 +218,7 @@ fun AuthFlowScreen(
                         onPasswordChange = { password = it },
                         rememberMe = rememberMe,
                         onRememberMeChange = { rememberMe = it },
+                        loginNotice = loginNotice,
                         isLoading = isLoading || isGoogleSignInLoading,
                         onRequestSignInCode = {
                             val cleanId = loginIdentifier.trim()
@@ -452,6 +454,7 @@ private fun SignInWelcomeBackView(
     onPasswordChange: (String) -> Unit,
     rememberMe: Boolean,
     onRememberMeChange: (Boolean) -> Unit,
+    loginNotice: String? = null,
     isLoading: Boolean,
     onRequestSignInCode: () -> Unit,
     onSignInWithPassword: () -> Unit,
@@ -561,6 +564,24 @@ private fun SignInWelcomeBackView(
                         color = VibeSlateText
                     )
 
+                    if (!loginNotice.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("session_expired_notice")
+                        ) {
+                            Text(
+                                text = loginNotice,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(22.dp))
 
                     VibeOutlinedTextField(
@@ -638,37 +659,27 @@ private fun SignInWelcomeBackView(
 
                     VibePrimaryButton(
                         text = "Sign In",
-                        onClick = onRequestSignInCode,
+                        onClick = onSignInWithPassword,
                         isLoading = isLoading,
                         testTag = "login_submit_button"
                     )
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
 
-                    Text(
-                        text = "Enter your email or username and password to request a sign-in verification code.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = VibeSlateText,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (password.isNotBlank()) {
-                        Box(
-                            modifier = Modifier.fillMaxWidth(),
-                            contentAlignment = Alignment.Center
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        TextButton(
+                            onClick = onRequestSignInCode,
+                            modifier = Modifier.testTag("login_request_otp_button")
                         ) {
-                            TextButton(
-                                onClick = onSignInWithPassword,
-                                modifier = Modifier.testTag("login_direct_password_button")
-                            ) {
-                                Text(
-                                    text = "Or sign in directly with password",
-                                    color = VibeBlue,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
+                            Text(
+                                text = "Sign in with a verification code instead",
+                                color = VibeBlue,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
 

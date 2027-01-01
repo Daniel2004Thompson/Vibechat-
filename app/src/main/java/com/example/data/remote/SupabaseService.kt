@@ -295,6 +295,7 @@ object SupabaseClientManager {
 
         val okHttp = OkHttpClient.Builder()
             .addInterceptor(authInterceptor)
+            .addInterceptor(SupabaseSessionManager.tokenRefreshInterceptor)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)

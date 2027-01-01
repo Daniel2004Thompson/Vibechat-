@@ -194,9 +194,19 @@ class SupabaseRealtimeClient {
         _connectionState.value = RealtimeConnectionState.DISCONNECTED
     }
 
+    /**
+     * Pushes a freshly rotated JWT to all active Realtime channels immediately, or reconnects
+     * if the WebSocket dropped while the user is still signed in.
+     */
+    @Synchronized
     fun updateAccessToken(newJwt: String?) {
-        if (newJwt.isNullOrBlank()) return
-        sendAccessTokenUpdate(newJwt)
+        if (newJwt.isNullOrBlank() || isStoppedByUser || activeUserId.isBlank()) return
+        val ws = webSocket
+        if (ws != null && _connectionState.value == RealtimeConnectionState.CONNECTED) {
+            sendAccessTokenUpdate(newJwt)
+        } else if (_connectionState.value == RealtimeConnectionState.DISCONNECTED) {
+            openSocket()
+        }
     }
 
     fun trackPresence(roomId: String?, isTyping: Boolean) {

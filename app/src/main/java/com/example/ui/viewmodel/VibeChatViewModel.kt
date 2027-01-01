@@ -22,6 +22,8 @@ import com.example.data.remote.RealtimeCallEvent
 import com.example.data.remote.RealtimeConnectionState
 import com.example.data.remote.SupabaseCallService
 import com.example.data.remote.SupabaseChatService
+import com.example.data.remote.SupabaseSessionManager
+import com.example.data.remote.TokenRefreshResult
 import com.example.ui.screens.ActiveCallUiState
 import com.example.ui.screens.CallPhase
 import com.example.util.CallHistoryCache
@@ -222,6 +224,12 @@ class VibeChatViewModel(
     private var typingIdleJob: Job? = null
     private var sessionInitJob: Job? = null
     private var chatRefreshJob: Job? = null
+    private var proactiveRefreshJob: Job? = null
+    private var sessionMaxAgeJob: Job? = null
+    @Volatile private var pendingSessionExpirySignOut: Boolean = false
+    private val _loginNotice = MutableStateFlow<String?>(null)
+    val loginNotice: StateFlow<String?> = _loginNotice.asStateFlow()
+    @Volatile private var activeSessionEpoch: Long = 0L
     private var lastChatSyncAttemptMillis: Long = 0L
     private var realtimeEventsJob: Job? = null
     private var callEventsJob: Job? = null
@@ -436,13 +444,50 @@ class VibeChatViewModel(
         )
 
     init {
+        SupabaseSessionManager.configure(
+            refreshTokenLoader = {
+                sessionState.value.refreshToken?.takeIf { it.isNotBlank() }
+            },
+            onTokensRefreshed = { newAccess, newRefresh ->
+                viewModelScope.launch {
+                    prefsRepository.updateAccessToken(newAccess, newRefresh)
+                    realtimeClient.updateAccessToken(newAccess)
+                    scheduleProactiveTokenRefresh(newAccess)
+                }
+            },
+            onSessionExpired = { reason ->
+                viewModelScope.launch {
+                    if (sessionState.value.isLoggedIn) {
+                        signOut(context = null, bannerMessage = reason)
+                    }
+                }
+            }
+        )
         viewModelScope.launch(Dispatchers.IO) {
             SupabaseChatService.hydrateSchemaHints(appContext)
             _vaultConfig.value = SupabaseClientManager.initializeFromVault(appContext)
             val prefs = prefsRepository.sessionFlow.first()
             if (prefs.isLoggedIn && prefs.userId.isNotBlank()) {
+                val now = System.currentTimeMillis()
+                val effectiveSignedInAt = if (prefs.signedInAtMillis > 0L) {
+                    prefs.signedInAtMillis
+                } else {
+                    prefsRepository.ensureSignedInAtMillis(now)
+                }
+                if (SupabaseSessionManager.isSessionMaxAgeExceeded(effectiveSignedInAt, now)) {
+                    _loginNotice.value = SupabaseSessionManager.SESSION_EXPIRED_MESSAGE
+                    signOut(context = appContext, bannerMessage = SupabaseSessionManager.SESSION_EXPIRED_MESSAGE)
+                    return@launch
+                }
+                scheduleSessionMaxAgeTimer(effectiveSignedInAt)
                 repository.purgeAllMockData(prefs.userId, prefs.email)
-                SupabaseClientManager.currentAccessToken = prefs.accessToken
+                SupabaseSessionManager.setSessionTokens(prefs.accessToken, prefs.refreshToken)
+                // Proactively refresh right away on cold launch if token expired overnight
+                if (!prefs.refreshToken.isNullOrBlank() && SupabaseSessionManager.isTokenExpiringSoon(prefs.accessToken)) {
+                    SupabaseSessionManager.ensureFreshAccessToken(forceRefresh = false)
+                }
+                val activeAccess = SupabaseClientManager.currentAccessToken ?: prefs.accessToken
+                scheduleProactiveTokenRefresh(activeAccess)
                 _callHistory.value = CallHistoryCache.load(appContext, prefs.userId)
                 repository.ensureSeededForUser(
                     userId = prefs.userId,
@@ -452,9 +497,9 @@ class VibeChatViewModel(
                     bio = prefs.bio,
                     avatarColor = prefs.avatarColor
                 )
-                initializeSupabaseChatSession(prefs.userId, prefs.username, prefs.accessToken, prefs.displayName)
+                initializeSupabaseChatSession(prefs.userId, prefs.username, activeAccess, prefs.displayName)
                 launch {
-                    if (SupabaseClientManager.currentAccessToken == prefs.accessToken) {
+                    if (!SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
                         SyncProfiler.measure("legacy_contacts_sync") {
                             repository.syncWithSupabase(prefs.userId, prefs.email)
                         }
@@ -465,6 +510,76 @@ class VibeChatViewModel(
             }
         }
         observeRealtimeEvents()
+    }
+
+    private fun scheduleProactiveTokenRefresh(accessToken: String?) {
+        proactiveRefreshJob?.cancel()
+        val delayMs = SupabaseSessionManager.millisUntilProactiveRefresh(accessToken) ?: return
+        val scheduledEpoch = activeSessionEpoch
+        proactiveRefreshJob = viewModelScope.launch {
+            delay(delayMs)
+            if (activeSessionEpoch != scheduledEpoch || SupabaseSessionManager.currentRefreshToken.isNullOrBlank()) {
+                return@launch
+            }
+            when (val res = SupabaseSessionManager.ensureFreshAccessToken(forceRefresh = false)) {
+                is TokenRefreshResult.Success -> scheduleProactiveTokenRefresh(res.accessToken)
+                is TokenRefreshResult.NetworkError -> {
+                    // Network is down: retry gently later, never sign the user out
+                    delay(60_000L)
+                    if (activeSessionEpoch == scheduledEpoch && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                        scheduleProactiveTokenRefresh(SupabaseClientManager.currentAccessToken)
+                    }
+                }
+                is TokenRefreshResult.Rejected,
+                TokenRefreshResult.NoRefreshToken -> Unit
+            }
+        }
+    }
+
+    private fun recordNewSignInSession(signedInAtMillis: Long) {
+        _loginNotice.value = null
+        pendingSessionExpirySignOut = false
+        scheduleSessionMaxAgeTimer(signedInAtMillis)
+    }
+
+    private fun isUserInActiveCall(): Boolean =
+        _callState.value.phase != CallPhase.IDLE
+
+    private fun shouldExpireCurrentSessionNow(): Boolean =
+        sessionState.value.isLoggedIn &&
+            SupabaseSessionManager.isSessionMaxAgeExceeded(sessionState.value.signedInAtMillis)
+
+    private fun scheduleSessionMaxAgeTimer(signedInAtMillis: Long) {
+        sessionMaxAgeJob?.cancel()
+        if (signedInAtMillis <= 0L) return
+        val scheduledEpoch = activeSessionEpoch
+        val remainingMs = SupabaseSessionManager.millisUntilSessionMaxAge(signedInAtMillis)
+        if (remainingMs <= 0L) {
+            handleSessionMaxAgeExpired()
+            return
+        }
+        sessionMaxAgeJob = viewModelScope.launch {
+            delay(remainingMs)
+            if (activeSessionEpoch == scheduledEpoch) {
+                handleSessionMaxAgeExpired()
+            }
+        }
+    }
+
+    private fun handleSessionMaxAgeExpired() {
+        if (!sessionState.value.isLoggedIn && SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return
+        }
+        if (isUserInActiveCall()) {
+            pendingSessionExpirySignOut = true
+            return
+        }
+        pendingSessionExpirySignOut = false
+        _loginNotice.value = SupabaseSessionManager.SESSION_EXPIRED_MESSAGE
+        signOut(
+            context = appContext,
+            bannerMessage = SupabaseSessionManager.SESSION_EXPIRED_MESSAGE
+        )
     }
 
     private fun observeRealtimeEvents() {
@@ -653,13 +768,15 @@ class VibeChatViewModel(
     ) {
         if (userId.isBlank() || accessToken.isNullOrBlank()) return
         sessionInitJob?.cancel()
+        val myEpoch = ++activeSessionEpoch
         SupabaseClientManager.currentAccessToken = accessToken
+        scheduleProactiveTokenRefresh(accessToken)
         SupabaseChatService.hydrateSchemaHints(appContext)
         sessionInitJob = viewModelScope.launch {
             val sessionStartNanos = System.nanoTime()
             val effectiveDisplayName = localDisplayName.ifBlank { sessionState.value.displayName }
             fun isSessionStillActive(): Boolean =
-                SupabaseClientManager.currentAccessToken == accessToken
+                activeSessionEpoch == myEpoch && !SupabaseClientManager.currentAccessToken.isNullOrBlank()
 
             // Phase 0: Start Realtime immediately and show any cached call history while syncing
             if (_callHistory.value.isEmpty()) {
@@ -1061,21 +1178,25 @@ class VibeChatViewModel(
                     SupabaseCallService.updateCallStatus(callId, SupabaseCallService.STATUS_MISSED)
                         .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
                 }
-                finishCallUi(if (isCaller) "No answer" else "Missed call")
+                finishCallUi(resolveMissedCallScreenNote(isCaller = isCaller))
             }
         }
     }
 
     private fun finishCallUi(note: String) {
+        if (_callState.value.phase == CallPhase.ENDED) return
         callTimerJob?.cancel()
         callTimeoutJob?.cancel()
         callAutoDismissJob?.cancel()
-        isCurrentCallCaller = false
         liveKitCallManager.disposeCall()
         _callState.update { it.copy(phase = CallPhase.ENDED, statusNote = note) }
         callAutoDismissJob = viewModelScope.launch {
             delay(1500L)
+            isCurrentCallCaller = false
             _callState.value = ActiveCallUiState()
+            if (pendingSessionExpirySignOut || shouldExpireCurrentSessionNow()) {
+                handleSessionMaxAgeExpired()
+            }
         }
     }
 
@@ -1315,7 +1436,7 @@ class VibeChatViewModel(
             }
             is RealtimeCallEvent.Delete -> {
                 removeCallHistoryRow(event.callId)
-                if (_callState.value.callId == event.callId && _callState.value.phase != CallPhase.IDLE) {
+                if (!shouldIgnoreCallUpdate(_callState.value.callId, _callState.value.phase, event.callId)) {
                     finishCallUi("Call ended")
                 }
             }
@@ -1383,7 +1504,7 @@ class VibeChatViewModel(
 
     private fun handleCallUpdate(call: CallRowDto) {
         val current = _callState.value
-        if (current.callId != call.id || current.phase == CallPhase.IDLE) return
+        if (shouldIgnoreCallUpdate(current.callId, current.phase, call.id)) return
         when (call.status.lowercase()) {
             "accepted", "active", "connected" -> {
                 callTimeoutJob?.cancel()
@@ -1402,7 +1523,10 @@ class VibeChatViewModel(
             }
             "declined", "rejected" -> finishCallUi("Declined")
             "ended", "cancelled", "canceled" -> finishCallUi("Call ended")
-            "missed" -> finishCallUi(if (isCurrentCallCaller) "No answer" else "Missed call")
+            "missed" -> {
+                val amCaller = isCurrentCallCaller || isSignalFromMe(call.callerId, sessionState.value)
+                finishCallUi(resolveMissedCallScreenNote(isCaller = amCaller))
+            }
         }
     }
 
@@ -1554,7 +1678,9 @@ class VibeChatViewModel(
             val result = repository.signInWithPassword(email, password)
             _isAuthLoading.value = false
             result.onSuccess { data ->
-                SupabaseClientManager.currentAccessToken = data.accessToken
+                val signInTime = System.currentTimeMillis()
+                SupabaseSessionManager.setSessionTokens(data.accessToken, data.refreshToken)
+                recordNewSignInSession(signInTime)
                 initializeSupabaseChatSession(data.userId, data.username, data.accessToken, data.displayName)
                 prefsRepository.saveSession(
                     userId = data.userId,
@@ -1565,7 +1691,8 @@ class VibeChatViewModel(
                     avatarColor = data.avatarColor,
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken,
-                    avatarUri = data.avatarUri
+                    avatarUri = data.avatarUri,
+                    signedInAtMillis = signInTime
                 )
                 showBanner(data.statusMessage)
                 onSuccess()
@@ -1633,7 +1760,9 @@ class VibeChatViewModel(
             )
             _isAuthLoading.value = false
             result.onSuccess { data ->
-                SupabaseClientManager.currentAccessToken = data.accessToken
+                val signInTime = System.currentTimeMillis()
+                SupabaseSessionManager.setSessionTokens(data.accessToken, data.refreshToken)
+                recordNewSignInSession(signInTime)
                 initializeSupabaseChatSession(data.userId, data.username, data.accessToken, data.displayName)
                 prefsRepository.saveSession(
                     userId = data.userId,
@@ -1644,7 +1773,8 @@ class VibeChatViewModel(
                     avatarColor = data.avatarColor,
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken,
-                    avatarUri = data.avatarUri
+                    avatarUri = data.avatarUri,
+                    signedInAtMillis = signInTime
                 )
                 showBanner(data.statusMessage)
                 onSuccess()
@@ -1716,7 +1846,9 @@ class VibeChatViewModel(
             val res = repository.verifyPasswordReset(email, cleanCode, newPassword)
             _isAuthLoading.value = false
             res.onSuccess { data ->
-                SupabaseClientManager.currentAccessToken = data.accessToken
+                val signInTime = System.currentTimeMillis()
+                SupabaseSessionManager.setSessionTokens(data.accessToken, data.refreshToken)
+                recordNewSignInSession(signInTime)
                 initializeSupabaseChatSession(data.userId, data.username, data.accessToken, data.displayName)
                 prefsRepository.saveSession(
                     userId = data.userId,
@@ -1727,7 +1859,8 @@ class VibeChatViewModel(
                     avatarColor = data.avatarColor,
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken,
-                    avatarUri = data.avatarUri
+                    avatarUri = data.avatarUri,
+                    signedInAtMillis = signInTime
                 )
                 showBanner(data.statusMessage)
                 onSuccess()
@@ -1754,7 +1887,9 @@ class VibeChatViewModel(
             val res = repository.verifyEmailOtpCode(email, otpCode, displayName, username, avatarColor)
             _isAuthLoading.value = false
             res.onSuccess { data ->
-                SupabaseClientManager.currentAccessToken = data.accessToken
+                val signInTime = System.currentTimeMillis()
+                SupabaseSessionManager.setSessionTokens(data.accessToken, data.refreshToken)
+                recordNewSignInSession(signInTime)
                 initializeSupabaseChatSession(data.userId, data.username, data.accessToken, data.displayName)
                 prefsRepository.saveSession(
                     userId = data.userId,
@@ -1765,7 +1900,8 @@ class VibeChatViewModel(
                     avatarColor = data.avatarColor,
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken,
-                    avatarUri = data.avatarUri
+                    avatarUri = data.avatarUri,
+                    signedInAtMillis = signInTime
                 )
                 showBanner(data.statusMessage)
                 onSuccess()
@@ -1799,8 +1935,10 @@ class VibeChatViewModel(
             )
             _isAuthLoading.value = false
             res.onSuccess { data ->
+                val signInTime = System.currentTimeMillis()
                 _googleAuthError.value = null
-                SupabaseClientManager.currentAccessToken = data.accessToken
+                SupabaseSessionManager.setSessionTokens(data.accessToken, data.refreshToken)
+                recordNewSignInSession(signInTime)
                 initializeSupabaseChatSession(data.userId, data.username, data.accessToken, data.displayName)
                 prefsRepository.saveSession(
                     userId = data.userId,
@@ -1811,7 +1949,8 @@ class VibeChatViewModel(
                     avatarColor = data.avatarColor,
                     accessToken = data.accessToken,
                     refreshToken = data.refreshToken,
-                    avatarUri = data.avatarUri
+                    avatarUri = data.avatarUri,
+                    signedInAtMillis = signInTime
                 )
                 showBanner(data.statusMessage)
                 onSuccess()
@@ -1904,8 +2043,15 @@ class VibeChatViewModel(
         }
     }
 
-    fun signOut(context: Context? = null) {
+    fun signOut(context: Context? = null, bannerMessage: String = "Signed out of VibeChat") {
         viewModelScope.launch {
+            activeSessionEpoch++
+            proactiveRefreshJob?.cancel()
+            sessionMaxAgeJob?.cancel()
+            pendingSessionExpirySignOut = false
+            if (bannerMessage != SupabaseSessionManager.SESSION_EXPIRED_MESSAGE) {
+                _loginNotice.value = null
+            }
             sessionInitJob?.cancel()
             messagesJob?.cancel()
             conversationJob?.cancel()
@@ -1944,7 +2090,7 @@ class VibeChatViewModel(
             chatRefreshJob?.cancel()
             lastChatSyncAttemptMillis = 0L
             hiddenMessageIds.clear()
-            SupabaseClientManager.currentAccessToken = null
+            SupabaseSessionManager.clearTokens()
             com.example.data.remote.SupabaseVoiceNoteService.clearCache()
             com.example.data.remote.SupabaseChatMediaService.clearCache()
             com.example.data.remote.SupabaseStatusService.clearCache()
@@ -1961,7 +2107,7 @@ class VibeChatViewModel(
             if (context != null) {
                 com.example.util.GoogleAuthManager.signOut(context, viewModelScope)
             }
-            showBanner("Signed out of VibeChat")
+            showBanner(bannerMessage)
         }
     }
 
@@ -1970,13 +2116,38 @@ class VibeChatViewModel(
     fun refreshChatsOnResume() {
         val session = sessionState.value
         val token = SupabaseClientManager.currentAccessToken ?: session.accessToken
-        if (!session.isLoggedIn || session.userId.isBlank() || token.isNullOrBlank()) return
+        if (!session.isLoggedIn || session.userId.isBlank()) return
+        if (session.signedInAtMillis > 0L) {
+            if (SupabaseSessionManager.isSessionMaxAgeExceeded(session.signedInAtMillis)) {
+                handleSessionMaxAgeExpired()
+                return
+            }
+            scheduleSessionMaxAgeTimer(session.signedInAtMillis)
+        }
+        if (token.isNullOrBlank()) return
+        SupabaseSessionManager.setSessionTokens(token, session.refreshToken)
+
         val now = System.currentTimeMillis()
-        if (now - lastChatSyncAttemptMillis < 5_000L) return
-        if (chatRefreshJob?.isActive == true || sessionInitJob?.isActive == true) return
+        val shouldSyncChats = (now - lastChatSyncAttemptMillis >= 5_000L) &&
+            chatRefreshJob?.isActive != true &&
+            sessionInitJob?.isActive != true
+        if (!shouldSyncChats) {
+            // Even when skipping a duplicate room sync, refresh an expiring/expired token on return
+            if (SupabaseSessionManager.isTokenExpiringSoon(token)) {
+                viewModelScope.launch {
+                    SupabaseSessionManager.ensureFreshAccessToken(forceRefresh = false)
+                }
+            }
+            return
+        }
         lastChatSyncAttemptMillis = now
         chatRefreshJob = viewModelScope.launch {
-            SupabaseClientManager.currentAccessToken = token
+            if (SupabaseSessionManager.isTokenExpiringSoon(token)) {
+                SupabaseSessionManager.ensureFreshAccessToken(forceRefresh = false)
+            }
+            val activeToken = SupabaseClientManager.currentAccessToken
+            if (activeToken.isNullOrBlank() || !sessionState.value.isLoggedIn) return@launch
+            scheduleProactiveTokenRefresh(activeToken)
             realtimeClient.connect(session.userId, session.username)
             repository.syncChatRoomsFromSupabase(
                 currentUserId = session.userId,
@@ -3351,6 +3522,18 @@ class VibeChatViewModel(
     }
 
     companion object {
+        internal fun resolveMissedCallScreenNote(isCaller: Boolean): String =
+            if (isCaller) "No answer" else "Missed call"
+
+        internal fun shouldIgnoreCallUpdate(
+            currentCallId: String,
+            currentPhase: CallPhase,
+            incomingCallId: String
+        ): Boolean =
+            currentCallId != incomingCallId ||
+                currentPhase == CallPhase.IDLE ||
+                currentPhase == CallPhase.ENDED
+
         fun provideFactory(context: Context): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -3361,17 +3544,19 @@ class VibeChatViewModel(
                     val prefs = UserPreferencesRepository(appContext)
                     val chatAssistRepo = ChatAssistRepository(
                         sessionTokenProvider = {
-                            SupabaseClientManager.currentAccessToken ?: prefs.sessionFlow.first().accessToken
+                            val current = SupabaseClientManager.currentAccessToken ?: prefs.sessionFlow.first().accessToken
+                            if (SupabaseSessionManager.isTokenExpiringSoon(current)) {
+                                when (val res = SupabaseSessionManager.ensureFreshAccessToken(forceRefresh = false)) {
+                                    is TokenRefreshResult.Success -> res.accessToken
+                                    else -> current
+                                }
+                            } else current
                         },
                         sessionRefresher = {
-                            val refresh = prefs.sessionFlow.first().refreshToken
-                            if (!refresh.isNullOrBlank()) {
-                                val res = repo.refreshSession(refresh)
-                                res.getOrNull()?.let { (newAccess, newRefresh) ->
-                                    prefs.updateAccessToken(newAccess, newRefresh)
-                                    newAccess
-                                }
-                            } else null
+                            when (val res = SupabaseSessionManager.ensureFreshAccessToken(forceRefresh = true)) {
+                                is TokenRefreshResult.Success -> res.accessToken
+                                else -> null
+                            }
                         }
                     )
                     return VibeChatViewModel(appContext, repo, prefs, chatAssistRepo) as T

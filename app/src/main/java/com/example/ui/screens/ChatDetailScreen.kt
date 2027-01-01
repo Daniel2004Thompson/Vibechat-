@@ -156,9 +156,10 @@ import coil.compose.AsyncImage
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.UserProfileEntity
-import com.example.ui.components.LiveRecordingWaveform
 import com.example.ui.components.VibeAvatar
 import com.example.ui.components.VibeChatThreadBackground
+import com.example.ui.components.VoiceNotePreviewPanel
+import com.example.ui.components.VoiceRecordingPanel
 import com.example.ui.components.VoiceWaveformPlayer
 import com.example.ui.components.ChatMediaImage
 import com.example.ui.components.ChatMediaFileCard
@@ -270,12 +271,48 @@ fun ChatDetailScreen(
         }
     }
 
-    // Voice Recording state
+    // Voice Recording state (shared globally across all accounts, 1-to-1, and group chats)
     var isRecordingVoice by remember { mutableStateOf(false) }
+    var isRecordingLocked by remember { mutableStateOf(false) }
+    var pendingVoicePreview by remember { mutableStateOf<VoiceRecorderHelper.VoiceRecordingResult?>(null) }
     val recordingSeconds by voiceRecorderHelper.elapsedSeconds.collectAsState()
-    val liveAmplitude by voiceRecorderHelper.liveAmplitude.collectAsState()
-    val isRecordingPaused by voiceRecorderHelper.isPaused.collectAsState()
+    val liveWaveformBars by voiceRecorderHelper.liveWaveformBars.collectAsState()
     val recordingError by voiceRecorderHelper.recordingError.collectAsState()
+
+    val stopRecordingToPreview: () -> Unit = {
+        val recordedSecondsSnapshot = recordingSeconds
+        val result = voiceRecorderHelper.stopRecording()
+        isRecordingVoice = false
+        isRecordingLocked = false
+        if (result.filePath != null) {
+            pendingVoicePreview = result.copy(
+                durationSec = result.durationSec.coerceAtLeast(recordedSecondsSnapshot.coerceAtLeast(1))
+            )
+        } else {
+            Toast.makeText(context, "Voice note recording failed. Please try again.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isRecordingVoice) {
+                voiceRecorderHelper.cancelRecording()
+            }
+            pendingVoicePreview?.filePath?.let { voiceRecorderHelper.discardRecordedFile(it) }
+        }
+    }
+
+    LaunchedEffect(isContactBlocked) {
+        if (isContactBlocked) {
+            if (isRecordingVoice) {
+                voiceRecorderHelper.cancelRecording()
+                isRecordingVoice = false
+                isRecordingLocked = false
+            }
+            pendingVoicePreview?.filePath?.let { voiceRecorderHelper.discardRecordedFile(it) }
+            pendingVoicePreview = null
+        }
+    }
 
     LaunchedEffect(recordingError) {
         val err = recordingError
@@ -288,8 +325,11 @@ fun ChatDetailScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
+            pendingVoicePreview?.filePath?.let { voiceRecorderHelper.discardRecordedFile(it) }
+            pendingVoicePreview = null
             val started = voiceRecorderHelper.startRecording()
             isRecordingVoice = started
+            isRecordingLocked = false
             if (!started) {
                 Toast.makeText(context, "Could not start microphone recording.", Toast.LENGTH_SHORT).show()
             }
@@ -1347,80 +1387,6 @@ fun ChatDetailScreen(
                             )
                         }
                     }
-                } else if (isRecordingVoice) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = {
-                                voiceRecorderHelper.cancelRecording()
-                                isRecordingVoice = false
-                            },
-                            modifier = Modifier.testTag("cancel_voice_note_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = "Cancel recording",
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
-
-                        LiveRecordingWaveform(
-                            durationSec = recordingSeconds,
-                            currentAmplitude = liveAmplitude,
-                            isPaused = isRecordingPaused,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 4.dp)
-                        )
-
-                        IconButton(
-                            onClick = {
-                                if (isRecordingPaused) {
-                                    voiceRecorderHelper.resumeRecording()
-                                } else {
-                                    voiceRecorderHelper.pauseRecording()
-                                }
-                            },
-                            modifier = Modifier.testTag("pause_resume_voice_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isRecordingPaused) Icons.Default.Mic else Icons.Default.Pause,
-                                contentDescription = if (isRecordingPaused) "Resume recording" else "Pause recording",
-                                tint = VibeBlue
-                            )
-                        }
-
-                        IconButton(
-                            onClick = {
-                                val result = voiceRecorderHelper.stopRecording()
-                                isRecordingVoice = false
-                                if (result.filePath != null) {
-                                    onSendVoice(
-                                        result.filePath,
-                                        result.durationSec.coerceAtLeast(recordingSeconds.coerceAtLeast(1)),
-                                        result.waveformCsv
-                                    )
-                                } else {
-                                    Toast.makeText(context, "Voice note recording failed. Please try again.", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(VibeBlue)
-                                .testTag("send_voice_note_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Finish and send voice note",
-                                tint = Color.White
-                            )
-                        }
-                    }
                 } else {
                     Column(
                         modifier = Modifier
@@ -1488,13 +1454,20 @@ fun ChatDetailScreen(
                             } else {
                                 IconButton(
                                     onClick = {
+                                        if (isRecordingVoice) {
+                                            stopRecordingToPreview()
+                                            return@IconButton
+                                        }
                                         val hasMicPerm = ContextCompat.checkSelfPermission(
                                             context,
                                             Manifest.permission.RECORD_AUDIO
                                         ) == PackageManager.PERMISSION_GRANTED
                                         if (hasMicPerm) {
+                                            pendingVoicePreview?.filePath?.let { voiceRecorderHelper.discardRecordedFile(it) }
+                                            pendingVoicePreview = null
                                             val started = voiceRecorderHelper.startRecording()
                                             isRecordingVoice = started
+                                            isRecordingLocked = false
                                             if (!started) {
                                                 Toast.makeText(context, "Could not start microphone recording.", Toast.LENGTH_SHORT).show()
                                             }
@@ -1509,8 +1482,8 @@ fun ChatDetailScreen(
                                         .testTag("record_voice_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Mic,
-                                        contentDescription = "Record voice note",
+                                        imageVector = if (isRecordingVoice) Icons.Default.Stop else Icons.Default.Mic,
+                                        contentDescription = if (isRecordingVoice) "Stop recording and preview" else "Record voice note",
                                         tint = Color.White
                                     )
                                 }
@@ -1610,6 +1583,47 @@ fun ChatDetailScreen(
                                     }
                                 }
                             }
+                        }
+
+                        // Redesigned live recording panel OR post-recording preview directly below composer
+                        val activePreview = pendingVoicePreview
+                        if (isRecordingVoice) {
+                            VoiceRecordingPanel(
+                                durationSec = recordingSeconds,
+                                waveformBars = liveWaveformBars,
+                                isLocked = isRecordingLocked,
+                                onCancel = {
+                                    voiceRecorderHelper.cancelRecording()
+                                    isRecordingVoice = false
+                                    isRecordingLocked = false
+                                },
+                                onToggleLock = {
+                                    isRecordingLocked = !isRecordingLocked
+                                },
+                                onStopAndPreview = stopRecordingToPreview
+                            )
+                        } else if (activePreview != null && activePreview.filePath != null) {
+                            VoiceNotePreviewPanel(
+                                filePath = activePreview.filePath,
+                                durationSec = activePreview.durationSec,
+                                waveformCsv = activePreview.waveformCsv,
+                                voiceRecorderHelper = voiceRecorderHelper,
+                                onDelete = {
+                                    voiceRecorderHelper.discardRecordedFile(activePreview.filePath)
+                                    pendingVoicePreview = null
+                                },
+                                onSend = {
+                                    if (voiceRecorderHelper.activePlaybackUri.value == activePreview.filePath) {
+                                        voiceRecorderHelper.stopPlayback()
+                                    }
+                                    pendingVoicePreview = null
+                                    onSendVoice(
+                                        activePreview.filePath,
+                                        activePreview.durationSec,
+                                        activePreview.waveformCsv
+                                    )
+                                }
+                            )
                         }
                     }
                 }
@@ -2462,6 +2476,23 @@ private fun MessageBubbleItem(
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
+                        }
+                    }
+                    if (message.messageType == "VOICE" && !isDeleted) {
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onLongPress)
+                                .testTag("voice_options_menu_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Voice note options",
+                                tint = bubbleTextColor.copy(alpha = 0.7f),
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }

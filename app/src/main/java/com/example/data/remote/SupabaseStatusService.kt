@@ -83,6 +83,7 @@ object SupabaseStatusService {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .addInterceptor(SupabaseSessionManager.tokenRefreshInterceptor)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(90, TimeUnit.SECONDS)

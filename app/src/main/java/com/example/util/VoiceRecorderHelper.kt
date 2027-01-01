@@ -21,6 +21,7 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * Production-grade voice note recorder & player modeled after WhatsApp/Telegram:
@@ -60,8 +61,31 @@ class VoiceRecorderHelper(private val context: Context) {
     private val _elapsedSeconds = MutableStateFlow(0)
     val elapsedSeconds: StateFlow<Int> = _elapsedSeconds.asStateFlow()
 
-    private val _liveAmplitude = MutableStateFlow(0.25f)
+    companion object {
+        const val LIVE_BAR_COUNT = 22
+        const val CALM_AMPLITUDE = 0.12f
+
+        /**
+         * Maps raw MediaRecorder.maxAmplitude (0..32767) to a smooth normalized waveform level.
+         * Silence maps to a calm short bar; real speech lifts bars naturally across [0.12f, 1f].
+         */
+        fun normalizeAmplitude(rawAmplitude: Int): Float {
+            if (rawAmplitude <= 120) return CALM_AMPLITUDE
+            val linear = (rawAmplitude.toFloat() / 18000f).coerceIn(0f, 1f)
+            return min(1f, max(CALM_AMPLITUDE, sqrt(linear)))
+        }
+
+        fun parseWaveformCsv(csv: String): List<Float> =
+            csv.split(",")
+                .mapNotNull { it.trim().toFloatOrNull() }
+                .map { it.coerceIn(0.12f, 1f) }
+    }
+
+    private val _liveAmplitude = MutableStateFlow(CALM_AMPLITUDE)
     val liveAmplitude: StateFlow<Float> = _liveAmplitude.asStateFlow()
+
+    private val _liveWaveformBars = MutableStateFlow(List(LIVE_BAR_COUNT) { CALM_AMPLITUDE })
+    val liveWaveformBars: StateFlow<List<Float>> = _liveWaveformBars.asStateFlow()
 
     private val _recordingError = MutableStateFlow<String?>(null)
     val recordingError: StateFlow<String?> = _recordingError.asStateFlow()
@@ -93,7 +117,8 @@ class VoiceRecorderHelper(private val context: Context) {
         stopRecordingCleanup()
         recordTickerJob?.cancel()
         _elapsedSeconds.value = 0
-        _liveAmplitude.value = 0.25f
+        _liveAmplitude.value = CALM_AMPLITUDE
+        _liveWaveformBars.value = List(LIVE_BAR_COUNT) { CALM_AMPLITUDE }
         _isPaused.value = false
         _recordingError.value = null
         accumulatedRecordMs = 0L
@@ -147,7 +172,7 @@ class VoiceRecorderHelper(private val context: Context) {
             mediaRecorder?.pause()
             accumulatedRecordMs += (System.currentTimeMillis() - segmentStartMillis).coerceAtLeast(0L)
             _isPaused.value = true
-            _liveAmplitude.value = 0.18f
+            _liveAmplitude.value = CALM_AMPLITUDE
             recordTickerJob?.cancel()
             true
         } catch (_: Exception) {
@@ -172,10 +197,17 @@ class VoiceRecorderHelper(private val context: Context) {
         recordTickerJob?.cancel()
         recordTickerJob = scope.launch {
             while (isRecording && !_isPaused.value) {
-                delay(100L)
+                delay(60L)
                 val totalMs = accumulatedRecordMs + (System.currentTimeMillis() - segmentStartMillis).coerceAtLeast(0L)
                 _elapsedSeconds.value = (totalMs / 1000L).toInt()
-                _liveAmplitude.value = sampleNormalizedAmplitude()
+                val amp = sampleNormalizedAmplitude()
+                _liveAmplitude.value = amp
+                val prev = _liveWaveformBars.value
+                _liveWaveformBars.value = if (prev.size >= LIVE_BAR_COUNT) {
+                    prev.drop(1) + amp
+                } else {
+                    (List(LIVE_BAR_COUNT - prev.size - 1) { CALM_AMPLITUDE } + prev + amp).takeLast(LIVE_BAR_COUNT)
+                }
             }
         }
     }
@@ -186,11 +218,7 @@ class VoiceRecorderHelper(private val context: Context) {
         } catch (_: Exception) {
             0
         }
-        val normalized = if (raw > 0) {
-            min(1f, max(0.16f, raw / 18000f))
-        } else {
-            0.18f
-        }
+        val normalized = normalizeAmplitude(raw)
         recordedAmplitudes.add(normalized)
         return normalized
     }
@@ -245,7 +273,20 @@ class VoiceRecorderHelper(private val context: Context) {
         currentOutputFile?.delete()
         currentOutputFile = null
         _elapsedSeconds.value = 0
+        _liveAmplitude.value = CALM_AMPLITUDE
+        _liveWaveformBars.value = List(LIVE_BAR_COUNT) { CALM_AMPLITUDE }
         _isPaused.value = false
+    }
+
+    fun discardRecordedFile(filePath: String?) {
+        if (filePath.isNullOrBlank()) return
+        if (_activePlaybackUri.value == filePath) {
+            stopPlayback()
+        }
+        runCatching {
+            val file = File(filePath)
+            if (file.exists()) file.delete()
+        }
     }
 
     private fun stopRecordingCleanup() {

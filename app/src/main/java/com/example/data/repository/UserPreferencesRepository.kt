@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -30,7 +31,8 @@ data class UserSessionPrefs(
     val groupNotificationsEnabled: Boolean = true,
     val callNotificationsEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
-    val rememberedLogin: String = ""
+    val rememberedLogin: String = "",
+    val signedInAtMillis: Long = 0L
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -56,6 +58,7 @@ class UserPreferencesRepository(private val context: Context) {
         val CALL_NOTIFICATIONS = booleanPreferencesKey("call_notifications")
         val VIBRATION = booleanPreferencesKey("vibration")
         val REMEMBERED_LOGIN = stringPreferencesKey("remembered_login")
+        val SIGNED_IN_AT_MILLIS = longPreferencesKey("signed_in_at_millis")
     }
 
     val sessionFlow: Flow<UserSessionPrefs> = context.dataStore.data.map { prefs ->
@@ -79,7 +82,8 @@ class UserPreferencesRepository(private val context: Context) {
             groupNotificationsEnabled = prefs[Keys.GROUP_NOTIFICATIONS] ?: true,
             callNotificationsEnabled = prefs[Keys.CALL_NOTIFICATIONS] ?: true,
             vibrationEnabled = prefs[Keys.VIBRATION] ?: true,
-            rememberedLogin = prefs[Keys.REMEMBERED_LOGIN] ?: ""
+            rememberedLogin = prefs[Keys.REMEMBERED_LOGIN] ?: "",
+            signedInAtMillis = prefs[Keys.SIGNED_IN_AT_MILLIS] ?: 0L
         )
     }
 
@@ -92,7 +96,8 @@ class UserPreferencesRepository(private val context: Context) {
         avatarColor: String,
         accessToken: String?,
         refreshToken: String? = null,
-        avatarUri: String? = null
+        avatarUri: String? = null,
+        signedInAtMillis: Long = System.currentTimeMillis()
     ) {
         context.dataStore.edit { prefs ->
             val prevUserId = prefs[Keys.USER_ID].orEmpty()
@@ -119,7 +124,26 @@ class UserPreferencesRepository(private val context: Context) {
             if (refreshToken != null) {
                 prefs[Keys.REFRESH_TOKEN] = refreshToken
             }
+            prefs[Keys.SIGNED_IN_AT_MILLIS] = signedInAtMillis
         }
+    }
+
+    /**
+     * Records a baseline sign-in timestamp only when missing (e.g. upgrading from an older app version).
+     * Never overwrites an existing sign-in time.
+     */
+    suspend fun ensureSignedInAtMillis(timestampMillis: Long = System.currentTimeMillis()): Long {
+        var resolved = timestampMillis
+        context.dataStore.edit { prefs ->
+            val existing = prefs[Keys.SIGNED_IN_AT_MILLIS] ?: 0L
+            if (existing > 0L) {
+                resolved = existing
+            } else {
+                prefs[Keys.SIGNED_IN_AT_MILLIS] = timestampMillis
+                resolved = timestampMillis
+            }
+        }
+        return resolved
     }
 
     suspend fun updateAccessToken(accessToken: String, refreshToken: String? = null) {
@@ -214,6 +238,7 @@ class UserPreferencesRepository(private val context: Context) {
             prefs.remove(Keys.AVATAR_COLOR)
             prefs.remove(Keys.ACCESS_TOKEN)
             prefs.remove(Keys.REFRESH_TOKEN)
+            prefs.remove(Keys.SIGNED_IN_AT_MILLIS)
         }
     }
 }

@@ -978,23 +978,18 @@ class VibeChatRepository(
     }
 
     suspend fun refreshSession(refreshToken: String): Result<Pair<String, String?>> = withContext(Dispatchers.IO) {
-        val api = SupabaseClientManager.api ?: return@withContext Result.failure(Exception("Cloud service not available"))
-        try {
-            val resp = api.refreshAuthToken(
-                grantType = "refresh_token",
-                request = mapOf("refresh_token" to refreshToken)
-            )
-            if (resp.isSuccessful && resp.body() != null) {
-                val newAccessToken = resp.body()?.accessToken
-                val newRefreshToken = resp.body()?.refreshToken ?: refreshToken
-                if (!newAccessToken.isNullOrBlank()) {
-                    SupabaseClientManager.currentAccessToken = newAccessToken
-                    return@withContext Result.success(Pair(newAccessToken, newRefreshToken))
-                }
-            }
-            Result.failure(Exception("Failed to refresh session"))
-        } catch (e: Exception) {
-            Result.failure(e)
+        if (refreshToken.isNotBlank() && com.example.data.remote.SupabaseSessionManager.currentRefreshToken.isNullOrBlank()) {
+            com.example.data.remote.SupabaseSessionManager.currentRefreshToken = refreshToken
+        }
+        when (val res = com.example.data.remote.SupabaseSessionManager.refreshBlocking(forceRefresh = true)) {
+            is com.example.data.remote.TokenRefreshResult.Success ->
+                Result.success(Pair(res.accessToken, res.refreshToken))
+            is com.example.data.remote.TokenRefreshResult.Rejected ->
+                Result.failure(Exception(res.message))
+            is com.example.data.remote.TokenRefreshResult.NetworkError ->
+                Result.failure(Exception(res.message))
+            com.example.data.remote.TokenRefreshResult.NoRefreshToken ->
+                Result.failure(Exception("No refresh token available"))
         }
     }
 
