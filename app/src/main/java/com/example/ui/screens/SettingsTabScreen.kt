@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.Call
@@ -123,9 +124,14 @@ fun SettingsTabScreen(
     onSetGroupNotifications: (Boolean) -> Unit = {},
     onSetCallNotifications: (Boolean) -> Unit = {},
     onSetVibration: (Boolean) -> Unit,
+    onSetReplySuggestions: (Boolean) -> Unit = {},
     onSyncSupabase: () -> Unit,
     onOpenChangeEmail: () -> Unit = {},
     onOpenChangePassword: () -> Unit = {},
+    isDeletingAccount: Boolean = false,
+    deleteAccountError: String? = null,
+    onClearDeleteAccountError: () -> Unit = {},
+    onDeleteAccount: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     var showEditProfileDialog by remember { mutableStateOf(false) }
@@ -138,6 +144,9 @@ fun SettingsTabScreen(
     var showSqlSchemaDialog by remember { mutableStateOf(false) }
     var showHardwareVaultDialog by remember { mutableStateOf(false) }
     var showSignOutConfirmDialog by remember { mutableStateOf(false) }
+    var showReplySuggestionsNoticeDialog by remember { mutableStateOf(false) }
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var deleteConfirmInput by remember { mutableStateOf("") }
 
     val blockedContacts = remember(allContacts) { allContacts.filter { it.isBlocked } }
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -326,6 +335,28 @@ fun SettingsTabScreen(
                             navyText = navyText,
                             subText = subText,
                             onClick = { showPrivacyDialog = true }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
+                        SettingsSwitchRow(
+                            icon = Icons.Default.AutoAwesome,
+                            title = "Reply Suggestions",
+                            subtitle = if (session.replySuggestionsEnabled) {
+                                "On • Sends recent chat text to Google Gemini"
+                            } else {
+                                "Off • Nothing sent to Google Gemini"
+                            },
+                            checked = session.replySuggestionsEnabled,
+                            navyText = navyText,
+                            subText = subText,
+                            modifier = Modifier.testTag("reply_suggestions_switch_row"),
+                            switchModifier = Modifier.testTag("reply_suggestions_switch"),
+                            onCheckedChange = { enable ->
+                                if (enable && !session.replySuggestionsEnabled) {
+                                    showReplySuggestionsNoticeDialog = true
+                                } else if (!enable) {
+                                    onSetReplySuggestions(false)
+                                }
+                            }
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = dividerColor)
                         SettingsActionRow(
@@ -753,6 +784,37 @@ fun SettingsTabScreen(
                 }
             }
 
+            // Delete Account Button
+            item {
+                Button(
+                    onClick = {
+                        deleteConfirmInput = ""
+                        onClearDeleteAccountError()
+                        showDeleteAccountDialog = true
+                    },
+                    enabled = !isDeletingAccount,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("delete_account_button"),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Delete account"
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Delete account",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
             // About VibeChat Branding Card
             item {
                 Card(
@@ -856,6 +918,172 @@ fun SettingsTabScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showPrivacyDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    // Reply Suggestions Notice Dialog (must be confirmed before enabling)
+    if (showReplySuggestionsNoticeDialog) {
+        AlertDialog(
+            onDismissRequest = { showReplySuggestionsNoticeDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = VibeBlue
+                )
+            },
+            title = { Text("Turn on Reply Suggestions?") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Reply Suggestions uses Google's Gemini API through VibeChat's backend.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "When enabled, opening a chat or updating messages in that chat sends up to the last 8 non-blank messages (labeled only \"me\" or \"them\", without names, emails, or user IDs) to Google's Gemini API. Because the app currently skips only \"AUDIO\" rather than \"VOICE\", those 8 items may include text messages and non-blank captions, filenames, or placeholders from voice-note, photo, file, vibe-card, or deleted messages.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "On the free tier, Google may use this text to improve its products and human reviewers may read it. Do not turn this on if you share sensitive or private information.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "While this switch is off, VibeChat sends nothing to Gemini for reply suggestions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showReplySuggestionsNoticeDialog = false
+                        onSetReplySuggestions(true)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VibeBlue),
+                    modifier = Modifier.testTag("confirm_enable_reply_suggestions_button")
+                ) {
+                    Text("Turn On", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showReplySuggestionsNoticeDialog = false },
+                    modifier = Modifier.testTag("cancel_enable_reply_suggestions_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Delete Account Confirmation Dialog
+    if (showDeleteAccountDialog) {
+        val canConfirmDelete = !isDeletingAccount &&
+            com.example.data.remote.SupabaseAccountDeletionService.isConfirmationValid(deleteConfirmInput)
+        AlertDialog(
+            onDismissRequest = {
+                if (!isDeletingAccount) {
+                    showDeleteAccountDialog = false
+                    deleteConfirmInput = ""
+                    onClearDeleteAccountError()
+                }
+            },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Delete account?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "This is permanent and cannot be undone. Your VibeChat account and associated data will be permanently deleted, and you will be signed out of this device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Type DELETE below to confirm.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = deleteConfirmInput,
+                        onValueChange = {
+                            deleteConfirmInput = it
+                            if (deleteAccountError != null) onClearDeleteAccountError()
+                        },
+                        enabled = !isDeletingAccount,
+                        singleLine = true,
+                        label = { Text("Confirmation") },
+                        placeholder = { Text("DELETE") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("delete_account_confirm_input")
+                    )
+                    if (!deleteAccountError.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = deleteAccountError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .padding(10.dp)
+                                    .testTag("delete_account_error_text")
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onDeleteAccount,
+                    enabled = canConfirmDelete,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_account_button")
+                ) {
+                    if (isDeletingAccount) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onError
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Deleting…")
+                    } else {
+                        Text("Delete account")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteAccountDialog = false
+                        deleteConfirmInput = ""
+                        onClearDeleteAccountError()
+                    },
+                    enabled = !isDeletingAccount,
+                    modifier = Modifier.testTag("cancel_delete_account_button")
+                ) {
+                    Text("Cancel")
+                }
             }
         )
     }
@@ -1492,11 +1720,15 @@ private fun SettingsSwitchRow(
     title: String,
     checked: Boolean,
     navyText: Color,
+    subtitle: String? = null,
+    subText: Color = navyText.copy(alpha = 0.65f),
+    modifier: Modifier = Modifier,
+    switchModifier: Modifier = Modifier,
     onCheckedChange: (Boolean) -> Unit
 ) {
     val isDarkSwitch = MaterialTheme.colorScheme.background.luminance() < 0.5f
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable { onCheckedChange(!checked) }
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -1505,7 +1737,9 @@ private fun SettingsSwitchRow(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
         ) {
             Icon(
                 imageVector = icon,
@@ -1514,18 +1748,30 @@ private fun SettingsSwitchRow(
                 modifier = Modifier.size(22.dp)
             )
             Spacer(modifier = Modifier.width(14.dp))
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                color = navyText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Column {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = navyText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = subText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            modifier = switchModifier,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = VibeBlue,

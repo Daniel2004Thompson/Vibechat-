@@ -177,6 +177,12 @@ class VibeChatViewModel(
     private val _isSyncingCloud = MutableStateFlow(false)
     val isSyncingCloud: StateFlow<Boolean> = _isSyncingCloud.asStateFlow()
 
+    private val _isDeletingAccount = MutableStateFlow(false)
+    val isDeletingAccount: StateFlow<Boolean> = _isDeletingAccount.asStateFlow()
+
+    private val _deleteAccountError = MutableStateFlow<String?>(null)
+    val deleteAccountError: StateFlow<String?> = _deleteAccountError.asStateFlow()
+
     // --- Supabase Chat Exact Contract States ---
     private val realtimeClient = com.example.data.remote.SupabaseRealtimeClient()
     val onlineUserIds: StateFlow<Set<String>> = realtimeClient.onlineUserIds
@@ -2043,72 +2049,112 @@ class VibeChatViewModel(
         }
     }
 
+    fun clearDeleteAccountError() {
+        _deleteAccountError.value = null
+    }
+
+    fun deleteAccount(context: Context? = null, onDeleted: () -> Unit = {}) {
+        if (_isDeletingAccount.value) return
+        viewModelScope.launch {
+            _isDeletingAccount.value = true
+            _deleteAccountError.value = null
+            try {
+                val activeToken = SupabaseClientManager.currentAccessToken
+                    ?: sessionState.value.accessToken
+                val res = com.example.data.remote.SupabaseAccountDeletionService
+                    .deleteCurrentAccount(accessTokenOverride = activeToken)
+                res.onSuccess {
+                    prefsRepository.setRememberedLogin("")
+                    performSignOutCleanup(
+                        context = context,
+                        bannerMessage = "Your account has been permanently deleted"
+                    )
+                    onDeleted()
+                }.onFailure { err ->
+                    val message = err.message?.takeIf { it.isNotBlank() }
+                        ?: "Failed to delete account. Please try again."
+                    _deleteAccountError.value = message
+                    showBanner(message)
+                }
+            } finally {
+                _isDeletingAccount.value = false
+            }
+        }
+    }
+
     fun signOut(context: Context? = null, bannerMessage: String = "Signed out of VibeChat") {
         viewModelScope.launch {
-            activeSessionEpoch++
-            proactiveRefreshJob?.cancel()
-            sessionMaxAgeJob?.cancel()
-            pendingSessionExpirySignOut = false
-            if (bannerMessage != SupabaseSessionManager.SESSION_EXPIRED_MESSAGE) {
-                _loginNotice.value = null
-            }
-            sessionInitJob?.cancel()
-            messagesJob?.cancel()
-            conversationJob?.cancel()
-            typingIdleJob?.cancel()
-            callTimerJob?.cancel()
-            callTimeoutJob?.cancel()
-            callAutoDismissJob?.cancel()
-            isCurrentCallCaller = false
-            liveKitCallManager.disposeCall()
-            _callState.value = ActiveCallUiState()
-            realtimeClient.disconnect()
-            _needsUsernameSetup.value = false
-            _usernameSetupError.value = null
-            _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
-            searchChatPeopleJob?.cancel()
-            searchSupabaseJob?.cancel()
-            _chatPeopleSearchResults.value = emptyList()
-            _supabaseSearchResults.value = emptyList()
-            _chatSearchQuery.value = ""
-            _contactSearchQuery.value = ""
-            _selectedChatFilter.value = ChatFilterType.ALL
-            _selectedContactFilter.value = ContactFilterType.ALL
-            _replyingToMessage.value = null
-            _activeConversationId.value = null
-            _activeConversation.value = null
-            _activeConversationMessages.value = emptyList()
-            _blockedUserIds.value = emptySet()
-            _editedMessageIds.value = emptySet()
-            _isStatusLoading.value = false
-            _isPostingStatus.value = false
-            _statusError.value = null
-            _statusViewersById.value = emptyMap()
-            _isStatusViewersLoading.value = false
-            _statusViewersError.value = null
-            sessionInitJob?.cancel()
-            chatRefreshJob?.cancel()
-            lastChatSyncAttemptMillis = 0L
-            hiddenMessageIds.clear()
-            SupabaseSessionManager.clearTokens()
-            com.example.data.remote.SupabaseVoiceNoteService.clearCache()
-            com.example.data.remote.SupabaseChatMediaService.clearCache()
-            com.example.data.remote.SupabaseStatusService.clearCache()
-            val previousUserId = sessionState.value.userId
-            CallHistoryCache.clear(appContext, previousUserId)
-            SyncProfiler.reset()
-            _callHistory.value = emptyList()
-            _hasMoreOlderByRoom.value = emptyMap()
-            _loadingOlderRoomIds.value = emptySet()
-            _uploadingMediaItems.value = emptyList()
-            _failedMediaSends.value = emptyList()
-            repository.clearCachedChatsForSignOut(context = appContext, userId = previousUserId)
-            prefsRepository.clearSession()
-            if (context != null) {
-                com.example.util.GoogleAuthManager.signOut(context, viewModelScope)
-            }
-            showBanner(bannerMessage)
+            performSignOutCleanup(context = context, bannerMessage = bannerMessage)
         }
+    }
+
+    private suspend fun performSignOutCleanup(
+        context: Context? = null,
+        bannerMessage: String = "Signed out of VibeChat"
+    ) {
+        activeSessionEpoch++
+        proactiveRefreshJob?.cancel()
+        sessionMaxAgeJob?.cancel()
+        pendingSessionExpirySignOut = false
+        if (bannerMessage != SupabaseSessionManager.SESSION_EXPIRED_MESSAGE) {
+            _loginNotice.value = null
+        }
+        sessionInitJob?.cancel()
+        messagesJob?.cancel()
+        conversationJob?.cancel()
+        typingIdleJob?.cancel()
+        callTimerJob?.cancel()
+        callTimeoutJob?.cancel()
+        callAutoDismissJob?.cancel()
+        isCurrentCallCaller = false
+        liveKitCallManager.disposeCall()
+        _callState.value = ActiveCallUiState()
+        realtimeClient.disconnect()
+        _needsUsernameSetup.value = false
+        _usernameSetupError.value = null
+        _exactUserSearchState.value = com.example.ui.components.ExactUserSearchState.Idle
+        searchChatPeopleJob?.cancel()
+        searchSupabaseJob?.cancel()
+        _chatPeopleSearchResults.value = emptyList()
+        _supabaseSearchResults.value = emptyList()
+        _chatSearchQuery.value = ""
+        _contactSearchQuery.value = ""
+        _selectedChatFilter.value = ChatFilterType.ALL
+        _selectedContactFilter.value = ContactFilterType.ALL
+        _replyingToMessage.value = null
+        _activeConversationId.value = null
+        _activeConversation.value = null
+        _activeConversationMessages.value = emptyList()
+        _blockedUserIds.value = emptySet()
+        _editedMessageIds.value = emptySet()
+        _isStatusLoading.value = false
+        _isPostingStatus.value = false
+        _statusError.value = null
+        _statusViewersById.value = emptyMap()
+        _isStatusViewersLoading.value = false
+        _statusViewersError.value = null
+        sessionInitJob?.cancel()
+        chatRefreshJob?.cancel()
+        lastChatSyncAttemptMillis = 0L
+        hiddenMessageIds.clear()
+        SupabaseSessionManager.clearTokens()
+        com.example.data.remote.SupabaseVoiceNoteService.clearCache()
+        com.example.data.remote.SupabaseChatMediaService.clearCache()
+        com.example.data.remote.SupabaseStatusService.clearCache()
+        val previousUserId = sessionState.value.userId
+        CallHistoryCache.clear(appContext, previousUserId)
+        SyncProfiler.reset()
+        _callHistory.value = emptyList()
+        _hasMoreOlderByRoom.value = emptyMap()
+        _loadingOlderRoomIds.value = emptySet()
+        _uploadingMediaItems.value = emptyList()
+        _failedMediaSends.value = emptyList()
+        repository.clearCachedChatsForSignOut(context = appContext, userId = previousUserId)
+        prefsRepository.clearSession()
+        if (context != null) {
+            com.example.util.GoogleAuthManager.signOut(context, viewModelScope)
+        }
+        showBanner(bannerMessage)
     }
 
     // --- Cloud Sync ---
@@ -2386,7 +2432,11 @@ class VibeChatViewModel(
         messagesJob = viewModelScope.launch {
             repository.observeMessages(conversationId).collect { list ->
                 _activeConversationMessages.value = list.filterNot { hiddenMessageIds.contains(it.id) }
-                loadSmartReplies(list, sessionState.value.userId)
+                if (sessionState.value.replySuggestionsEnabled) {
+                    loadSmartReplies(list, sessionState.value.userId)
+                } else {
+                    dismissSmartReplies()
+                }
             }
         }
     }
@@ -3332,6 +3382,15 @@ class VibeChatViewModel(
         viewModelScope.launch { prefsRepository.setVibrationEnabled(enabled) }
     }
 
+    fun setReplySuggestionsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepository.setReplySuggestionsEnabled(enabled)
+            if (!enabled) {
+                dismissSmartReplies()
+            }
+        }
+    }
+
     // --- AI Chat Assist Operations ---
 
     /**
@@ -3418,6 +3477,10 @@ class VibeChatViewModel(
      */
     fun loadSmartReplies(conversationMessages: List<MessageEntity>, currentUserId: String) {
         smartRepliesJob?.cancel()
+        if (!shouldFetchSmartReplies(sessionState.value.replySuggestionsEnabled, conversationMessages)) {
+            _smartRepliesState.value = SmartRepliesState.Idle
+            return
+        }
         val last8 = conversationMessages
             .filter { it.content.isNotBlank() && it.messageType != "AUDIO" }
             .takeLast(8)
@@ -3433,18 +3496,26 @@ class VibeChatViewModel(
         }
 
         smartRepliesJob = viewModelScope.launch {
+            if (!sessionState.value.replySuggestionsEnabled) {
+                _smartRepliesState.value = SmartRepliesState.Idle
+                return@launch
+            }
             _smartRepliesState.value = SmartRepliesState.Loading
             when (val res = chatAssistRepository.replies(last8)) {
                 is ChatAssistResult.Success -> {
                     val replies = res.data.take(3)
-                    _smartRepliesState.value = if (replies.isNotEmpty()) {
+                    _smartRepliesState.value = if (sessionState.value.replySuggestionsEnabled && replies.isNotEmpty()) {
                         SmartRepliesState.Success(replies)
                     } else {
                         SmartRepliesState.Idle
                     }
                 }
                 is ChatAssistResult.Error -> {
-                    _smartRepliesState.value = SmartRepliesState.Error(res.message)
+                    _smartRepliesState.value = if (sessionState.value.replySuggestionsEnabled) {
+                        SmartRepliesState.Error(res.message)
+                    } else {
+                        SmartRepliesState.Idle
+                    }
                 }
             }
         }
@@ -3522,6 +3593,13 @@ class VibeChatViewModel(
     }
 
     companion object {
+        internal fun shouldFetchSmartReplies(
+            replySuggestionsEnabled: Boolean,
+            conversationMessages: List<MessageEntity>
+        ): Boolean =
+            replySuggestionsEnabled &&
+                conversationMessages.any { it.content.isNotBlank() && it.messageType != "AUDIO" }
+
         internal fun resolveMissedCallScreenNote(isCaller: Boolean): String =
             if (isCaller) "No answer" else "Missed call"
 

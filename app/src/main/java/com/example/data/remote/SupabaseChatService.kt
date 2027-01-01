@@ -47,7 +47,8 @@ data class ChatRoomSummaryDto(
     val lastMessageStatus: String,
     val visibleMessageCount: Int,
     val unreadCount: Int,
-    val myLastReadAtMillis: Long? = null
+    val myLastReadAtMillis: Long? = null,
+    val otherPeerDeleted: Boolean = false
 )
 
 data class VisibleRoomsSyncResult(
@@ -1470,8 +1471,18 @@ object SupabaseChatService {
                             it.isNotBlank() &&
                                 (isGroup || !normalizedSelfLabels.contains(it.trim().removePrefix("@").lowercase()))
                         }
+                    val peerId = peer?.id
+                    val isPeerDeleted = isDeletedPeer(
+                        isGroup = isGroup,
+                        profileQuerySucceeded = peerMeta.profileQuerySucceeded,
+                        peerId = peerId,
+                        selfIds = selfIds,
+                        loadedProfileIds = loadedProfileIds
+                    )
                     val displayName = if (isGroup) {
                         safeRoomMetaName ?: peerLabel ?: "Group Chat"
+                    } else if (isPeerDeleted) {
+                        DELETED_ACCOUNT_LABEL
                     } else {
                         peerLabel ?: safeRoomMetaName ?: "Chat"
                     }
@@ -1487,9 +1498,9 @@ object SupabaseChatService {
                         roomId = roomId,
                         name = displayName,
                         otherUserId = fallbackPeerId,
-                        otherUsername = peer?.username,
-                        otherAvatarUrl = peer?.avatarUrl,
-                        otherAvatarLoaded = peer?.id?.lowercase()?.let { loadedProfileIds.contains(it) } == true,
+                        otherUsername = if (isPeerDeleted) null else peer?.username,
+                        otherAvatarUrl = if (isPeerDeleted) null else peer?.avatarUrl,
+                        otherAvatarLoaded = if (isPeerDeleted) true else (peer?.id?.lowercase()?.let { loadedProfileIds.contains(it) } == true),
                         isGroup = isGroup,
                         lastMessageId = latest.id,
                         lastMessageBody = formatMessagePreview(latest),
@@ -1498,7 +1509,8 @@ object SupabaseChatService {
                         lastMessageStatus = latest.deliveryStatus,
                         visibleMessageCount = nonEmpty.size,
                         unreadCount = unread,
-                        myLastReadAtMillis = myLastReadAt
+                        myLastReadAtMillis = myLastReadAt,
+                        otherPeerDeleted = isPeerDeleted
                     )
                 }.sortedByDescending { it.lastMessageCreatedAtMillis }
 
@@ -1561,8 +1573,24 @@ object SupabaseChatService {
         val profilesByRoom: Map<String, ChatProfileDto>,
         val lastReadAtByRoom: Map<String, Long>,
         val selfLastReadAtByRoom: Map<String, Long> = emptyMap(),
-        val loadedProfileIds: Set<String> = emptySet()
+        val loadedProfileIds: Set<String> = emptySet(),
+        val profileQuerySucceeded: Boolean = false
     )
+
+    internal const val DELETED_ACCOUNT_LABEL = "Deleted account"
+
+    internal fun isDeletedPeer(
+        isGroup: Boolean,
+        profileQuerySucceeded: Boolean,
+        peerId: String?,
+        selfIds: Set<String>,
+        loadedProfileIds: Set<String>
+    ): Boolean {
+        if (isGroup || !profileQuerySucceeded) return false
+        val normalized = peerId?.trim()?.lowercase().orEmpty()
+        if (normalized.isBlank() || selfIds.contains(normalized)) return false
+        return !loadedProfileIds.contains(normalized)
+    }
 
     suspend fun fetchPeerLastReadAt(roomId: String, currentUserId: String): Long? =
         withContext(Dispatchers.IO) {
@@ -1710,7 +1738,8 @@ object SupabaseChatService {
                 },
                 lastReadAtByRoom = lastReadByRoom,
                 selfLastReadAtByRoom = selfLastReadByRoom,
-                loadedProfileIds = loadedIds
+                loadedProfileIds = loadedIds,
+                profileQuerySucceeded = true
             )
         } catch (_: Exception) {
             PeerRoomsMetadata(emptyMap(), emptyMap())

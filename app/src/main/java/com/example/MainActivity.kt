@@ -221,6 +221,8 @@ private fun VibeChatMainContent() {
     val failedMediaSends by viewModel.failedMediaSends.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val isSyncingCloud by viewModel.isSyncingCloud.collectAsStateWithLifecycle()
+    val isDeletingAccount by viewModel.isDeletingAccount.collectAsStateWithLifecycle()
+    val deleteAccountError by viewModel.deleteAccountError.collectAsStateWithLifecycle()
     val isStatusLoading by viewModel.isStatusLoading.collectAsStateWithLifecycle()
     val isPostingStatus by viewModel.isPostingStatus.collectAsStateWithLifecycle()
     val statusError by viewModel.statusError.collectAsStateWithLifecycle()
@@ -902,9 +904,20 @@ private fun VibeChatMainContent() {
                                                     onSetGroupNotifications = viewModel::setGroupNotificationsEnabled,
                                                     onSetCallNotifications = viewModel::setCallNotificationsEnabled,
                                                     onSetVibration = viewModel::setVibrationEnabled,
+                                                    onSetReplySuggestions = viewModel::setReplySuggestionsEnabled,
                                                     onSyncSupabase = viewModel::syncWithSupabaseCloud,
                                                     onOpenChangeEmail = { overlayRoute = OverlayRoute.CHANGE_EMAIL },
                                                     onOpenChangePassword = { overlayRoute = OverlayRoute.CHANGE_PASSWORD },
+                                                    isDeletingAccount = isDeletingAccount,
+                                                    deleteAccountError = deleteAccountError,
+                                                    onClearDeleteAccountError = viewModel::clearDeleteAccountError,
+                                                    onDeleteAccount = {
+                                                        viewModel.deleteAccount(context) {
+                                                            overlayRoute = OverlayRoute.NONE
+                                                            selectedTab = MainTab.CHATS
+                                                            activeStatusGroup = null
+                                                        }
+                                                    },
                                                     onSignOut = {
                                                         overlayRoute = OverlayRoute.NONE
                                                         selectedTab = MainTab.CHATS

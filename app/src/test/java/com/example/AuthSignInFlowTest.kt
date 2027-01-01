@@ -94,30 +94,22 @@ class AuthSignInFlowTest {
     }
 
     @Test
-    fun `verification code login still works when explicitly selected`() {
-        var otpEmail: String? = null
-
+    fun `sign in screen shows only password and google sign in options`() {
         composeTestRule.setContent {
             VibeChatTheme {
                 AuthFlowScreen(
                     isLoading = false,
                     onSignInPassword = { _, _ -> },
                     onSignUpEmail = { _, _, _, _, _, _, _ -> },
-                    onRequestOtp = { email, _, _, onSent ->
-                        otpEmail = email
-                        onSent()
-                    },
+                    onRequestOtp = { _, _, _, _ -> },
                     onVerifyOtp = { _, _, _, _, _ -> }
                 )
             }
         }
 
-        composeTestRule.onNodeWithTag("login_email_input").performTextInput("user@example.com")
-        composeTestRule.onNodeWithTag("login_request_otp_button").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-
-        assertEquals("user@example.com", otpEmail)
-        composeTestRule.onNodeWithText("Enter Verification Code").assertIsDisplayed()
-        assertTrue(true)
+        composeTestRule.onNodeWithTag("login_submit_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("google_signin_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("login_request_otp_button").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Sign in with a verification code instead").assertDoesNotExist()
     }
 }

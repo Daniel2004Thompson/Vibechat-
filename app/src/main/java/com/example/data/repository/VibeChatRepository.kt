@@ -2265,7 +2265,9 @@ class VibeChatRepository(
                 rooms.forEach { room ->
                     if (!room.otherUserId.isNullOrBlank()) {
                         val existingPeer = existingProfilesById[room.otherUserId]
-                        val resolvedPeerAvatar = if (room.otherAvatarLoaded) {
+                        val resolvedPeerAvatar = if (room.otherPeerDeleted) {
+                            null
+                        } else if (room.otherAvatarLoaded) {
                             room.otherAvatarUrl
                         } else {
                             room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingPeer?.avatarUri
@@ -2273,12 +2275,16 @@ class VibeChatRepository(
                         val updatedPeer = (existingPeer ?: UserProfileEntity(
                             id = room.otherUserId,
                             email = "",
-                            username = room.otherUsername.orEmpty(),
-                            displayName = room.name,
+                            username = if (room.otherPeerDeleted) "" else room.otherUsername.orEmpty(),
+                            displayName = if (room.otherPeerDeleted) com.example.data.remote.SupabaseChatService.DELETED_ACCOUNT_LABEL else room.name,
                             avatarUri = resolvedPeerAvatar
                         )).copy(
-                            username = room.otherUsername?.takeIf { it.isNotBlank() } ?: existingPeer?.username.orEmpty(),
-                            displayName = room.name.takeIf { it.isNotBlank() } ?: existingPeer?.displayName ?: "Chat",
+                            username = if (room.otherPeerDeleted) "" else (room.otherUsername?.takeIf { it.isNotBlank() } ?: existingPeer?.username.orEmpty()),
+                            displayName = if (room.otherPeerDeleted) {
+                                com.example.data.remote.SupabaseChatService.DELETED_ACCOUNT_LABEL
+                            } else {
+                                room.name.takeIf { it.isNotBlank() } ?: existingPeer?.displayName ?: "Chat"
+                            },
                             avatarUri = resolvedPeerAvatar,
                             isSavedContact = existingPeer?.isSavedContact ?: false
                         )
@@ -2296,16 +2302,22 @@ class VibeChatRepository(
                     ).distinctBy { it.lowercase() }.joinToString(",")
                     val existingIsSelfNamed = existingConv != null && !room.isGroup &&
                         selfLabels.contains(existingConv.name.trim().removePrefix("@").lowercase())
-                    val resolvedName = room.name
-                        .takeIf {
-                            it.isNotBlank() &&
-                                !it.equals("Chat", ignoreCase = true) &&
-                                (room.isGroup || !selfLabels.contains(it.trim().removePrefix("@").lowercase()))
-                        }
-                        ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
-                        ?: room.otherUsername?.takeIf { it.isNotBlank() }
-                        ?: "Chat"
-                    val resolvedConvAvatar = if (!room.isGroup && room.otherAvatarLoaded) {
+                    val resolvedName = if (room.otherPeerDeleted && !room.isGroup) {
+                        com.example.data.remote.SupabaseChatService.DELETED_ACCOUNT_LABEL
+                    } else {
+                        room.name
+                            .takeIf {
+                                it.isNotBlank() &&
+                                    !it.equals("Chat", ignoreCase = true) &&
+                                    (room.isGroup || !selfLabels.contains(it.trim().removePrefix("@").lowercase()))
+                            }
+                            ?: existingConv?.name?.takeIf { !existingIsSelfNamed }
+                            ?: room.otherUsername?.takeIf { it.isNotBlank() }
+                            ?: "Chat"
+                    }
+                    val resolvedConvAvatar = if (!room.isGroup && room.otherPeerDeleted) {
+                        null
+                    } else if (!room.isGroup && room.otherAvatarLoaded) {
                         room.otherAvatarUrl
                     } else {
                         room.otherAvatarUrl?.takeIf { it.isNotBlank() } ?: existingConv?.avatarUri

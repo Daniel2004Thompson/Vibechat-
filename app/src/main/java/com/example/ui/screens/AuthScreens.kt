@@ -220,20 +220,6 @@ fun AuthFlowScreen(
                         onRememberMeChange = { rememberMe = it },
                         loginNotice = loginNotice,
                         isLoading = isLoading || isGoogleSignInLoading,
-                        onRequestSignInCode = {
-                            val cleanId = loginIdentifier.trim()
-                            if (cleanId.isBlank()) {
-                                onShowMessage("Please enter your email address or username")
-                                return@SignInWelcomeBackView
-                            }
-                            if (rememberMe) onSaveRememberedLogin(cleanId) else onSaveRememberedLogin("")
-                            pendingOrigin = AuthStep.SIGN_IN
-                            otpCode = ""
-                            onRequestOtp(cleanId, "", "") {
-                                resendSeconds = 45
-                                step = AuthStep.OTP_VERIFY
-                            }
-                        },
                         onSignInWithPassword = {
                             val cleanId = loginIdentifier.trim()
                             if (cleanId.isBlank() || password.isBlank()) {
@@ -456,7 +442,6 @@ private fun SignInWelcomeBackView(
     onRememberMeChange: (Boolean) -> Unit,
     loginNotice: String? = null,
     isLoading: Boolean,
-    onRequestSignInCode: () -> Unit,
     onSignInWithPassword: () -> Unit,
     onForgotPassword: () -> Unit,
     onGoogleClick: () -> Unit,
@@ -663,25 +648,6 @@ private fun SignInWelcomeBackView(
                         isLoading = isLoading,
                         testTag = "login_submit_button"
                     )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Box(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        TextButton(
-                            onClick = onRequestSignInCode,
-                            modifier = Modifier.testTag("login_request_otp_button")
-                        ) {
-                            Text(
-                                text = "Sign in with a verification code instead",
-                                color = VibeBlue,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
 
                     AuthOrDivider()
 

@@ -32,7 +32,8 @@ data class UserSessionPrefs(
     val callNotificationsEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
     val rememberedLogin: String = "",
-    val signedInAtMillis: Long = 0L
+    val signedInAtMillis: Long = 0L,
+    val replySuggestionsEnabled: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -59,6 +60,7 @@ class UserPreferencesRepository(private val context: Context) {
         val VIBRATION = booleanPreferencesKey("vibration")
         val REMEMBERED_LOGIN = stringPreferencesKey("remembered_login")
         val SIGNED_IN_AT_MILLIS = longPreferencesKey("signed_in_at_millis")
+        val REPLY_SUGGESTIONS = booleanPreferencesKey("reply_suggestions")
     }
 
     val sessionFlow: Flow<UserSessionPrefs> = context.dataStore.data.map { prefs ->
@@ -83,7 +85,8 @@ class UserPreferencesRepository(private val context: Context) {
             callNotificationsEnabled = prefs[Keys.CALL_NOTIFICATIONS] ?: true,
             vibrationEnabled = prefs[Keys.VIBRATION] ?: true,
             rememberedLogin = prefs[Keys.REMEMBERED_LOGIN] ?: "",
-            signedInAtMillis = prefs[Keys.SIGNED_IN_AT_MILLIS] ?: 0L
+            signedInAtMillis = prefs[Keys.SIGNED_IN_AT_MILLIS] ?: 0L,
+            replySuggestionsEnabled = prefs[Keys.REPLY_SUGGESTIONS] ?: false
         )
     }
 
@@ -225,6 +228,10 @@ class UserPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.VIBRATION] = enabled }
     }
 
+    suspend fun setReplySuggestionsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.REPLY_SUGGESTIONS] = enabled }
+    }
+
     suspend fun clearSession() {
         context.dataStore.edit { prefs ->
             prefs[Keys.IS_LOGGED_IN] = false
@@ -239,6 +246,7 @@ class UserPreferencesRepository(private val context: Context) {
             prefs.remove(Keys.ACCESS_TOKEN)
             prefs.remove(Keys.REFRESH_TOKEN)
             prefs.remove(Keys.SIGNED_IN_AT_MILLIS)
+            prefs.remove(Keys.REPLY_SUGGESTIONS)
         }
     }
 }
