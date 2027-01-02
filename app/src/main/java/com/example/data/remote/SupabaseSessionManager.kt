@@ -297,11 +297,12 @@ object SupabaseSessionManager {
     private fun executeRefreshHttp(refreshToken: String): TokenRefreshResult {
         val baseUrl = SupabaseClientManager.rawUrl.trimEnd('/')
             .ifBlank { SupabaseClientManager.DEFAULT_ACCESS_POINT_URL }
-        val targetPath = "/auth/v1/token?grant_type=refresh_token"
+        val targetPath = "/auth/v1/token"
+        val refreshUrl = "$baseUrl$targetPath?grant_type=refresh_token"
         val bodyJson = JSONObject().put("refresh_token", refreshToken).toString()
 
         val reqBuilder = Request.Builder()
-            .url("$baseUrl$targetPath")
+            .url(refreshUrl)
             .header("Content-Type", "application/json")
             .header("x-target-path", targetPath)
             .post(bodyJson.toRequestBody(jsonMediaType))

@@ -258,6 +258,16 @@ object SupabaseClientManager {
             cachedService ?: buildServiceOrNull().also { cachedService = it }
         }
 
+    internal fun buildTargetPathHeader(encodedPath: String): String {
+        val afterAccessPoint = encodedPath.substringAfter("Access-point", "").trim()
+        val pathOnly = afterAccessPoint.substringBefore("?")
+        return when {
+            pathOnly.startsWith("/") -> pathOnly
+            pathOnly.isNotBlank() -> "/$pathOnly"
+            else -> "/"
+        }
+    }
+
     private fun buildServiceOrNull(): SupabaseApiService? {
         val activeEndpoint = runtimeEndpointUrl.ifBlank { DEFAULT_ACCESS_POINT_URL }
         if (!activeEndpoint.startsWith("http://") && !activeEndpoint.startsWith("https://")) {
@@ -271,18 +281,12 @@ object SupabaseClientManager {
             val builder = originalRequest.newBuilder()
                 .header("Content-Type", "application/json")
 
-            // Provide x-target-path header for the Edge Function access-point
-            val fullUrl = originalRequest.url
-            val pathStr = fullUrl.encodedPath
-            val afterAccessPoint = pathStr.substringAfter("Access-point", "").trim()
-            val targetPath = when {
-                afterAccessPoint.startsWith("/") -> afterAccessPoint
-                afterAccessPoint.isNotBlank() -> "/$afterAccessPoint"
-                else -> "/"
-            }
-            val queryStr = fullUrl.query
-            val fullTargetPath = if (queryStr.isNullOrBlank()) targetPath else "$targetPath?$queryStr"
-            builder.header("x-target-path", fullTargetPath)
+            // Provide path-only x-target-path header for the Edge Function access-point.
+            // Do NOT append the query string here: Access-point already forwards the URL's
+            // query string, and duplicating it corrupts parameters like grant_type
+            // (causing Supabase Auth to reply "unsupported_grant_type").
+            val targetPath = buildTargetPathHeader(originalRequest.url.encodedPath)
+            builder.header("x-target-path", targetPath)
 
             // Only attach user's authenticated bearer token if logged in.
             // All API keys have been removed — the Edge Function handles backend auth.
