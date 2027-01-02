@@ -31,6 +31,36 @@ jobs:
             yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
           fi
 
+      - name: Validate and decode fixed PKCS12 keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::Missing required GitHub secret: KEYSTORE_BASE64"
+            exit 1
+          fi
+          if [ -z "${KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::Missing required GitHub secret: KEYSTORE_PASSWORD"
+            exit 1
+          fi
+
+          KEYSTORE_FILE="$RUNNER_TEMP/vibechat-signing.p12"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Decoded PKCS12 keystore is empty. Check KEYSTORE_BASE64."
+            exit 1
+          fi
+
+          keytool -list \
+            -storetype PKCS12 \
+            -keystore "$KEYSTORE_FILE" \
+            -storepass:env KEYSTORE_PASSWORD \
+            -alias vibechat > /dev/null
+          echo "Fixed PKCS12 keystore verified (alias: vibechat)."
+
       - name: Prepare debug keystore
         run: |
           if [ -s debug.keystore.base64 ]; then
@@ -100,9 +130,67 @@ jobs:
           else
             gradle :app:assembleDebug --no-daemon
           fi
-          mkdir -p dist-apk
+
+      - name: Sign APK with fixed PKCS12 keystore
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ] || [ ! -x "$BUILD_TOOLS_DIR/zipalign" ]; then
+            echo "::error::Android build-tools (apksigner/zipalign) not found."
+            exit 1
+          fi
+
+          KEYSTORE_FILE="$RUNNER_TEMP/vibechat-signing.p12"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Fixed PKCS12 keystore file not found."
+            exit 1
+          fi
+
           APK_SOURCE=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
-          cp "$APK_SOURCE" "dist-apk/VibeChat-v${{ steps.app_version.outputs.version }}-debug.apk"
+          if [ -z "$APK_SOURCE" ] || [ ! -f "$APK_SOURCE" ]; then
+            echo "::error::Built debug APK not found."
+            exit 1
+          fi
+
+          STRIPPED_APK="$RUNNER_TEMP/vibechat-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/vibechat-aligned.apk"
+          OUTPUT_APK="dist-apk/VibeChat-v${{ steps.app_version.outputs.version }}-debug.apk"
+          mkdir -p dist-apk
+
+          cp "$APK_SOURCE" "$STRIPPED_APK"
+          zip -d "$STRIPPED_APK" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" >/dev/null 2>&1 || true
+
+          ZIPALIGN_HELP="$("$BUILD_TOOLS_DIR/zipalign" 2>&1 || true)"
+          if printf '%s\n' "$ZIPALIGN_HELP" | grep -q -- '-P <pagesize_kb>'; then
+            "$BUILD_TOOLS_DIR/zipalign" -f -P 16 4 "$STRIPPED_APK" "$ALIGNED_APK"
+          else
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$STRIPPED_APK" "$ALIGNED_APK"
+          fi
+
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-type PKCS12 \
+            --ks-key-alias vibechat \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEYSTORE_PASSWORD \
+            --out "$OUTPUT_APK" \
+            "$ALIGNED_APK"
+
+          EXPECTED_SHA1=$(keytool -J-Duser.language=en -J-Duser.country=US -list -v \
+            -storetype PKCS12 -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD -alias vibechat \
+            | awk '/^[[:space:]]*SHA1:/{gsub(":","",$2); print tolower($2); exit}')
+          ACTUAL_SHA1=$("$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$OUTPUT_APK" \
+            | awk 'tolower($0) ~ /sha-1 digest:/{print tolower($NF); exit}')
+
+          if [ -z "$EXPECTED_SHA1" ] || [ "$EXPECTED_SHA1" != "$ACTUAL_SHA1" ]; then
+            echo "::error::Signed APK SHA-1 does not match the fixed PKCS12 keystore certificate."
+            exit 1
+          fi
+
+          rm -f "$STRIPPED_APK" "$ALIGNED_APK"
 
       - name: Print APK package name and SHA-1
         run: |
@@ -163,3 +251,10 @@ jobs:
               --notes "Automated build release for VibeChat ${TAG}." \
               --target "$GITHUB_SHA"
           fi
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/vibechat-signing.p12" \
+                "$RUNNER_TEMP/vibechat-unsigned.apk" \
+                "$RUNNER_TEMP/vibechat-aligned.apk"

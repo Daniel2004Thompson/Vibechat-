@@ -51,7 +51,9 @@ enum class ChatFilterType(val label: String) {
     ALL("All"),
     UNREAD("Unread"),
     GROUPS("Groups"),
-    DIRECT("Direct")
+    DIRECT("Direct"),
+    COMMUNITIES("Communities"),
+    CHANNELS("Channels")
 }
 
 enum class ContactFilterType(val label: String) {
@@ -238,6 +240,8 @@ class VibeChatViewModel(
     @Volatile private var activeSessionEpoch: Long = 0L
     private var lastChatSyncAttemptMillis: Long = 0L
     private var realtimeEventsJob: Job? = null
+    private var roomEventsJob: Job? = null
+    private var roomSyncDebounceJob: Job? = null
     private var callEventsJob: Job? = null
     private var statusEventsJob: Job? = null
     private var statusReactionEventsJob: Job? = null
@@ -247,6 +251,62 @@ class VibeChatViewModel(
     private var callTimeoutJob: Job? = null
     private var callAutoDismissJob: Job? = null
     private var isCurrentCallCaller: Boolean = false
+    @Volatile private var hasGroupCallBeenAnswered: Boolean = false
+    private val declinedGroupCallIds = mutableSetOf<String>()
+
+    private val _directoryProfiles = MutableStateFlow<List<com.example.data.remote.ChatProfileDto>>(emptyList())
+    val directoryProfiles: StateFlow<List<com.example.data.remote.ChatProfileDto>> = _directoryProfiles.asStateFlow()
+
+    private val _isLoadingDirectoryProfiles = MutableStateFlow(false)
+    val isLoadingDirectoryProfiles: StateFlow<Boolean> = _isLoadingDirectoryProfiles.asStateFlow()
+
+    private val _isCreatingGroup = MutableStateFlow(false)
+    val isCreatingGroup: StateFlow<Boolean> = _isCreatingGroup.asStateFlow()
+
+    private val _communities = MutableStateFlow<List<com.example.data.remote.CommunityDto>>(emptyList())
+    val communities: StateFlow<List<com.example.data.remote.CommunityDto>> = _communities.asStateFlow()
+
+    private val _isLoadingCommunities = MutableStateFlow(false)
+    val isLoadingCommunities: StateFlow<Boolean> = _isLoadingCommunities.asStateFlow()
+
+    private val _activeCommunityDetail = MutableStateFlow<com.example.data.remote.CommunityDetailPayload?>(null)
+    val activeCommunityDetail: StateFlow<com.example.data.remote.CommunityDetailPayload?> = _activeCommunityDetail.asStateFlow()
+
+    private val _isLoadingCommunityDetail = MutableStateFlow(false)
+    val isLoadingCommunityDetail: StateFlow<Boolean> = _isLoadingCommunityDetail.asStateFlow()
+
+    private val _isSubmittingCommunityAction = MutableStateFlow(false)
+    val isSubmittingCommunityAction: StateFlow<Boolean> = _isSubmittingCommunityAction.asStateFlow()
+
+    private val _announcementRoomIds = MutableStateFlow<Set<String>>(emptySet())
+    val announcementRoomIds: StateFlow<Set<String>> = _announcementRoomIds.asStateFlow()
+
+    private val _adminAnnouncementRoomIds = MutableStateFlow<Set<String>>(emptySet())
+    val adminAnnouncementRoomIds: StateFlow<Set<String>> = _adminAnnouncementRoomIds.asStateFlow()
+
+    private val _channels = MutableStateFlow<List<com.example.data.remote.ChannelDto>>(emptyList())
+    val channels: StateFlow<List<com.example.data.remote.ChannelDto>> = _channels.asStateFlow()
+
+    private val _channelRoomIds = MutableStateFlow<Set<String>>(emptySet())
+    val channelRoomIds: StateFlow<Set<String>> = _channelRoomIds.asStateFlow()
+
+    private val _adminChannelRoomIds = MutableStateFlow<Set<String>>(emptySet())
+    val adminChannelRoomIds: StateFlow<Set<String>> = _adminChannelRoomIds.asStateFlow()
+
+    private val _isLoadingChannels = MutableStateFlow(false)
+    val isLoadingChannels: StateFlow<Boolean> = _isLoadingChannels.asStateFlow()
+
+    private val _channelSearchQuery = MutableStateFlow("")
+    val channelSearchQuery: StateFlow<String> = _channelSearchQuery.asStateFlow()
+
+    private val _channelSearchResults = MutableStateFlow<List<com.example.data.remote.ChannelDto>>(emptyList())
+    val channelSearchResults: StateFlow<List<com.example.data.remote.ChannelDto>> = _channelSearchResults.asStateFlow()
+
+    private val _isSearchingChannels = MutableStateFlow(false)
+    val isSearchingChannels: StateFlow<Boolean> = _isSearchingChannels.asStateFlow()
+
+    private val _isSubmittingChannelAction = MutableStateFlow(false)
+    val isSubmittingChannelAction: StateFlow<Boolean> = _isSubmittingChannelAction.asStateFlow()
 
     val liveKitCallManager = LiveKitCallManager(appContext)
     private val _callState = MutableStateFlow(ActiveCallUiState())
@@ -280,9 +340,10 @@ class VibeChatViewModel(
         conversations.filter { conv ->
             val participantsLower = conv.participantIds().map { it.trim().lowercase() }
             val convIdLower = conv.id.lowercase()
-            val isUserParticipant = conv.isGroup ||
+            val isUserParticipant =
                 participantsLower.any { selfTokens.contains(it) } ||
-                selfTokens.any { convIdLower.contains(it) }
+                selfTokens.any { convIdLower.contains(it) } ||
+                convIdLower.startsWith("conv_self_")
 
             isUserParticipant && conv.lastMessageText.isNotBlank()
         }
@@ -305,18 +366,21 @@ class VibeChatViewModel(
         _chatSearchQuery,
         _selectedChatFilter,
         _callHistory,
-        sessionState
-    ) { conversations, query, filter, calls, session ->
-        val selfIds = resolveSelfCallIds(session)
+        _channelRoomIds
+    ) { conversations, query, filter, calls, channelIds ->
+        val selfIds = resolveSelfCallIds(sessionState.value)
         val filtered = conversations.filter { conv ->
             val matchesQuery = query.isBlank() ||
                 conv.name.contains(query, ignoreCase = true) ||
                 conv.lastMessageText.contains(query, ignoreCase = true)
+            val isChannel = channelIds.contains(conv.id)
             val matchesFilter = when (filter) {
                 ChatFilterType.ALL -> true
                 ChatFilterType.UNREAD -> conv.unreadCount > 0
-                ChatFilterType.GROUPS -> conv.isGroup
-                ChatFilterType.DIRECT -> !conv.isGroup
+                ChatFilterType.GROUPS -> conv.isGroup && !isChannel
+                ChatFilterType.DIRECT -> !conv.isGroup && !isChannel
+                ChatFilterType.COMMUNITIES -> false
+                ChatFilterType.CHANNELS -> false
             }
             matchesQuery && matchesFilter
         }
@@ -702,6 +766,28 @@ class VibeChatViewModel(
                 handleRealtimeCallEvent(event)
             }
         }
+        roomEventsJob?.cancel()
+        roomEventsJob = viewModelScope.launch {
+            realtimeClient.incomingRoomEvents.collect {
+                val s = sessionState.value
+                if (s.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return@collect
+                roomSyncDebounceJob?.cancel()
+                roomSyncDebounceJob = viewModelScope.launch {
+                    delay(300L)
+                    repository.syncChatRoomsFromSupabase(
+                        currentUserId = s.userId,
+                        selfDisplayName = s.displayName,
+                        selfUsername = s.username,
+                        context = appContext
+                    )
+                    loadCommunities()
+                    loadChannels()
+                    _activeCommunityDetail.value?.community?.id?.let { activeCid ->
+                        refreshCommunityDetail(activeCid)
+                    }
+                }
+            }
+        }
         statusEventsJob?.cancel()
         statusEventsJob = viewModelScope.launch {
             realtimeClient.incomingStatusEvents.collect { event ->
@@ -845,6 +931,17 @@ class VibeChatViewModel(
                             }
                         }
                     }
+                    val groupRoomIds = repository.conversationsFlow.first()
+                        .filter { it.isGroup && SupabaseChatService.isUuid(it.id) }
+                        .map { it.id }
+                        .toSet()
+                    if (groupRoomIds.isNotEmpty()) {
+                        SupabaseCallService.fetchCallsForRooms(groupRoomIds).onSuccess { rows ->
+                            if (isSessionStillActive() && sessionState.value.isLoggedIn && rows.isNotEmpty()) {
+                                mergeCallHistoryRows(rows, replaceAll = false)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -856,6 +953,20 @@ class VibeChatViewModel(
                             _blockedUserIds.value = blocked
                         }
                     }
+                }
+            }
+
+            launch {
+                if (!isSessionStillActive()) return@launch
+                SyncProfiler.measure("phase2_communities") {
+                    loadCommunities()
+                }
+            }
+
+            launch {
+                if (!isSessionStillActive()) return@launch
+                SyncProfiler.measure("phase2_channels") {
+                    loadChannels()
                 }
             }
 
@@ -959,6 +1070,8 @@ class VibeChatViewModel(
         typingIdleJob?.cancel()
         sessionInitJob?.cancel()
         realtimeEventsJob?.cancel()
+        roomEventsJob?.cancel()
+        roomSyncDebounceJob?.cancel()
         callEventsJob?.cancel()
         statusEventsJob?.cancel()
         statusReactionEventsJob?.cancel()
@@ -1063,10 +1176,22 @@ class VibeChatViewModel(
         }
         viewModelScope.launch {
             val selfUuid = SupabaseChatService.resolveSelfUuid(candidateUid) ?: candidateUid
-            if (!SupabaseChatService.isUuid(selfUuid)) return@launch
-            SupabaseCallService.fetchCallsForUser(selfUuid).onSuccess { rows ->
-                if (sessionState.value.isLoggedIn && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
-                    mergeCallHistoryRows(rows, replaceAll = false)
+            if (SupabaseChatService.isUuid(selfUuid)) {
+                SupabaseCallService.fetchCallsForUser(selfUuid).onSuccess { rows ->
+                    if (sessionState.value.isLoggedIn && !SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+                        mergeCallHistoryRows(rows, replaceAll = false)
+                    }
+                }
+            }
+            val groupRoomIds = repository.conversationsFlow.first()
+                .filter { it.isGroup && SupabaseChatService.isUuid(it.id) }
+                .map { it.id }
+                .toSet()
+            if (groupRoomIds.isNotEmpty()) {
+                SupabaseCallService.fetchCallsForRooms(groupRoomIds).onSuccess { rows ->
+                    if (sessionState.value.isLoggedIn && !SupabaseClientManager.currentAccessToken.isNullOrBlank() && rows.isNotEmpty()) {
+                        mergeCallHistoryRows(rows, replaceAll = false)
+                    }
                 }
             }
         }
@@ -1075,8 +1200,17 @@ class VibeChatViewModel(
     private fun refreshCallsForConversation(roomId: String, userId: String) {
         if (roomId.startsWith("conv_self_") || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return
         viewModelScope.launch {
-            val conv = repository.conversationsFlow.first().firstOrNull { it.id == roomId }
-            if (conv == null || conv.isGroup) return@launch
+            val conv = repository.conversationsFlow.first().firstOrNull { it.id == roomId } ?: return@launch
+            if (conv.isGroup) {
+                if (SupabaseChatService.isUuid(roomId)) {
+                    SupabaseCallService.fetchCallsForRoom(roomId).onSuccess { rows ->
+                        if (rows.isNotEmpty() && sessionState.value.isLoggedIn) {
+                            mergeCallHistoryRows(rows, replaceAll = false)
+                        }
+                    }
+                }
+                return@launch
+            }
             val selfUuid = SupabaseChatService.resolveSelfUuid(userId) ?: userId
             if (!SupabaseChatService.isUuid(selfUuid)) return@launch
             val peerIdCandidate = conv.participantIds().firstOrNull {
@@ -1110,18 +1244,40 @@ class VibeChatViewModel(
             (session.email.isNotBlank() && fromUserId.equals(session.email, ignoreCase = true))
     }
 
+    private fun buildParticipantNameMap(roomId: String): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        allProfiles.value.forEach { profile ->
+            val label = profile.displayName.ifBlank { profile.username }.ifBlank { return@forEach }
+            map[profile.id] = label
+            map[profile.id.lowercase()] = label
+        }
+        _directoryProfiles.value.forEach { dto ->
+            val label = dto.displayName.ifBlank { dto.username.orEmpty() }.ifBlank { return@forEach }
+            map[dto.id] = label
+            map[dto.id.lowercase()] = label
+        }
+        return map
+    }
+
     private fun wireLiveKitCallbacks(callId: String) {
         liveKitCallManager.onPeerJoined = {
             viewModelScope.launch {
                 callTimeoutJob?.cancel()
-                val shouldStartTimer = _callState.value.callId == callId &&
-                    _callState.value.phase != CallPhase.CONNECTED &&
-                    _callState.value.phase != CallPhase.ENDED &&
-                    _callState.value.phase != CallPhase.IDLE
-                _callState.update { current ->
-                    if (current.callId == callId && current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) {
-                        current.copy(phase = CallPhase.CONNECTED, statusNote = null)
-                    } else current
+                val current = _callState.value
+                val shouldStartTimer = current.callId == callId &&
+                    current.phase != CallPhase.CONNECTED &&
+                    current.phase != CallPhase.ENDED &&
+                    current.phase != CallPhase.IDLE
+                if (current.callId == callId && current.isGroupCall && current.isStarter && !hasGroupCallBeenAnswered) {
+                    hasGroupCallBeenAnswered = true
+                    patchLocalCallStatus(callId, SupabaseCallService.STATUS_ACCEPTED)
+                    SupabaseCallService.updateCallStatus(callId, SupabaseCallService.STATUS_ACCEPTED)
+                        .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                }
+                _callState.update { state ->
+                    if (state.callId == callId && state.phase != CallPhase.IDLE && state.phase != CallPhase.ENDED) {
+                        state.copy(phase = CallPhase.CONNECTED, statusNote = null)
+                    } else state
                 }
                 if (shouldStartTimer) {
                     startCallTimer(callId)
@@ -1131,6 +1287,10 @@ class VibeChatViewModel(
         liveKitCallManager.onPeerLeft = {
             viewModelScope.launch {
                 val current = _callState.value
+                if (current.callId == callId && current.isGroupCall) {
+                    // Group calls continue until the starter ends the call or the user leaves
+                    return@launch
+                }
                 if (current.callId == callId && current.phase == CallPhase.CONNECTED) {
                     patchLocalCallStatus(callId, SupabaseCallService.STATUS_ENDED)
                     SupabaseCallService.updateCallStatus(callId, SupabaseCallService.STATUS_ENDED)
@@ -1143,15 +1303,29 @@ class VibeChatViewModel(
             viewModelScope.launch {
                 val current = _callState.value
                 if (current.callId == callId && current.phase != CallPhase.ENDED && current.phase != CallPhase.IDLE) {
-                    val targetStatus = if (isCurrentCallCaller && current.phase == CallPhase.OUTGOING_RINGING) {
-                        SupabaseCallService.STATUS_MISSED
+                    if (current.isGroupCall) {
+                        if (current.isStarter) {
+                            val targetStatus = if (!hasGroupCallBeenAnswered && current.phase == CallPhase.OUTGOING_RINGING) {
+                                SupabaseCallService.STATUS_MISSED
+                            } else {
+                                SupabaseCallService.STATUS_ENDED
+                            }
+                            patchLocalCallStatus(callId, targetStatus)
+                            SupabaseCallService.updateCallStatus(callId, targetStatus)
+                                .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                        }
+                        finishCallUi(reason ?: if (current.isStarter) "Call ended" else "Left call")
                     } else {
-                        SupabaseCallService.STATUS_ENDED
+                        val targetStatus = if (isCurrentCallCaller && current.phase == CallPhase.OUTGOING_RINGING) {
+                            SupabaseCallService.STATUS_MISSED
+                        } else {
+                            SupabaseCallService.STATUS_ENDED
+                        }
+                        patchLocalCallStatus(callId, targetStatus)
+                        SupabaseCallService.updateCallStatus(callId, targetStatus)
+                            .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                        finishCallUi(reason ?: "Call ended")
                     }
-                    patchLocalCallStatus(callId, targetStatus)
-                    SupabaseCallService.updateCallStatus(callId, targetStatus)
-                        .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
-                    finishCallUi(reason ?: "Call ended")
                 }
             }
         }
@@ -1176,8 +1350,24 @@ class VibeChatViewModel(
         callTimeoutJob = viewModelScope.launch {
             delay(30_000L)
             val current = _callState.value
-            val stillRinging = current.callId == callId &&
-                (current.phase == CallPhase.OUTGOING_RINGING || current.phase == CallPhase.INCOMING_RINGING)
+            if (current.callId != callId) return@launch
+            if (current.isGroupCall) {
+                if (current.isStarter) {
+                    if (!hasGroupCallBeenAnswered &&
+                        (current.phase == CallPhase.OUTGOING_RINGING || current.phase == CallPhase.CONNECTING)
+                    ) {
+                        patchLocalCallStatus(callId, SupabaseCallService.STATUS_MISSED)
+                        SupabaseCallService.updateCallStatus(callId, SupabaseCallService.STATUS_MISSED)
+                            .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                        finishCallUi("No answer")
+                    }
+                } else if (current.phase == CallPhase.INCOMING_RINGING) {
+                    // Non-starter timeout only closes their own incoming screen
+                    finishCallUi("Missed group call")
+                }
+                return@launch
+            }
+            val stillRinging = current.phase == CallPhase.OUTGOING_RINGING || current.phase == CallPhase.INCOMING_RINGING
             if (stillRinging) {
                 patchLocalCallStatus(callId, SupabaseCallService.STATUS_MISSED)
                 if (isCaller) {
@@ -1199,6 +1389,7 @@ class VibeChatViewModel(
         callAutoDismissJob = viewModelScope.launch {
             delay(1500L)
             isCurrentCallCaller = false
+            hasGroupCallBeenAnswered = false
             _callState.value = ActiveCallUiState()
             if (pendingSessionExpirySignOut || shouldExpireCurrentSessionNow()) {
                 handleSessionMaxAgeExpired()
@@ -1292,6 +1483,10 @@ class VibeChatViewModel(
         val session = sessionState.value
         if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
             showBanner("Please sign in to place calls")
+            return
+        }
+        if (roomId.isNotBlank() && !canCallInRoom(roomId)) {
+            showBanner("Calls are not available here")
             return
         }
         if (peerUserId.isBlank() && !SupabaseChatService.isUuid(roomId)) {
@@ -1428,6 +1623,169 @@ class VibeChatViewModel(
         }
     }
 
+    fun startGroupCall(
+        roomId: String,
+        groupName: String,
+        avatarColor: String,
+        avatarUri: String?,
+        isVideo: Boolean
+    ) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to place calls")
+            return
+        }
+        if (!SupabaseChatService.isUuid(roomId)) {
+            showBanner("Cannot start group call: invalid group room ID")
+            return
+        }
+        if (!canCallInRoom(roomId)) {
+            showBanner(
+                if (isChannelRoom(roomId)) "Calls are not available in Channels"
+                else "Only admins can start calls in Announcements"
+            )
+            return
+        }
+        if (_callState.value.phase != CallPhase.IDLE) {
+            showBanner("A call is already in progress")
+            return
+        }
+        val selfUuid = SupabaseChatService.resolveSelfUuid(session.userId) ?: session.userId
+        if (realtimeClient.connectionState.value != RealtimeConnectionState.CONNECTED) {
+            realtimeClient.connect(selfUuid, session.username)
+        }
+
+        callAutoDismissJob?.cancel()
+        isCurrentCallCaller = true
+        hasGroupCallBeenAnswered = false
+        val safeGroupName = groupName.ifBlank { "Group Call" }
+        _callState.value = ActiveCallUiState(
+            phase = CallPhase.OUTGOING_RINGING,
+            callId = "",
+            roomId = roomId,
+            peerUserId = "",
+            peerName = safeGroupName,
+            peerAvatarColor = avatarColor.ifBlank { "#0066E6" },
+            peerAvatarUri = avatarUri,
+            isVideo = isVideo,
+            isSpeakerOn = isVideo,
+            statusNote = "Starting group call…",
+            isGroupCall = true,
+            isStarter = true,
+            groupName = safeGroupName,
+            participantNames = buildParticipantNameMap(roomId)
+        )
+        liveKitCallManager.startOutgoingRingback(speakerOn = isVideo)
+
+        viewModelScope.launch {
+            val callRow = SupabaseCallService.createGroupCall(
+                roomId = roomId,
+                isVideo = isVideo
+            ).getOrElse { err ->
+                showBanner(err.localizedMessage ?: "Could not start group call")
+                finishCallUi(err.localizedMessage ?: "Call failed")
+                return@launch
+            }
+            upsertCallHistoryRow(callRow)
+
+            if (_callState.value.phase != CallPhase.OUTGOING_RINGING) {
+                patchLocalCallStatus(callRow.id, SupabaseCallService.STATUS_MISSED)
+                SupabaseCallService.updateCallStatus(callRow.id, SupabaseCallService.STATUS_MISSED)
+                    .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                return@launch
+            }
+
+            _callState.update {
+                it.copy(
+                    callId = callRow.id,
+                    roomId = callRow.roomId ?: roomId,
+                    statusNote = "Calling group…"
+                )
+            }
+            startRingingTimeout(callRow.id, isCaller = true)
+
+            val connectRes = connectToLiveKitForCall(
+                callId = callRow.id,
+                isVideo = isVideo,
+                speakerOn = isVideo,
+                micMuted = _callState.value.isMicMuted,
+                cameraOff = _callState.value.isCameraOff
+            )
+            connectRes.onFailure { err ->
+                if (_callState.value.callId == callRow.id) {
+                    patchLocalCallStatus(callRow.id, SupabaseCallService.STATUS_ENDED)
+                    SupabaseCallService.updateCallStatus(callRow.id, SupabaseCallService.STATUS_ENDED)
+                        .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                    showBanner(err.localizedMessage ?: "Could not connect to group call")
+                    finishCallUi(err.localizedMessage ?: "Connection failed")
+                }
+            }
+        }
+    }
+
+    fun joinGroupCall(
+        call: CallRowDto,
+        groupName: String,
+        avatarColor: String,
+        avatarUri: String?
+    ) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to join calls")
+            return
+        }
+        if (!call.isGroupCall || call.id.isBlank()) return
+        if (!canCallInRoom(call.roomId)) {
+            showBanner(
+                if (isChannelRoom(call.roomId)) "Calls are not available in Channels"
+                else "Only admins can join or start calls in Announcements"
+            )
+            return
+        }
+        if (_callState.value.phase != CallPhase.IDLE) {
+            showBanner("A call is already in progress")
+            return
+        }
+        declinedGroupCallIds.remove(call.id)
+        val amStarter = isSignalFromMe(call.callerId, session)
+        val safeGroupName = groupName.ifBlank { "Group Call" }
+        val roomId = call.roomId.orEmpty()
+
+        callAutoDismissJob?.cancel()
+        isCurrentCallCaller = amStarter
+        hasGroupCallBeenAnswered = call.status.lowercase() in setOf("accepted", "active", "connected")
+        _callState.value = ActiveCallUiState(
+            phase = CallPhase.CONNECTING,
+            callId = call.id,
+            roomId = roomId,
+            peerUserId = call.callerId,
+            peerName = safeGroupName,
+            peerAvatarColor = avatarColor.ifBlank { "#0066E6" },
+            peerAvatarUri = avatarUri,
+            isVideo = call.isVideo,
+            isSpeakerOn = call.isVideo,
+            statusNote = "Joining call…",
+            isGroupCall = true,
+            isStarter = amStarter,
+            groupName = safeGroupName,
+            participantNames = buildParticipantNameMap(roomId)
+        )
+
+        viewModelScope.launch {
+            val connectRes = connectToLiveKitForCall(
+                callId = call.id,
+                isVideo = call.isVideo,
+                speakerOn = call.isVideo,
+                micMuted = _callState.value.isMicMuted,
+                cameraOff = _callState.value.isCameraOff
+            )
+            connectRes.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not join group call")
+                finishCallUi(err.localizedMessage ?: "Connection failed")
+            }
+        }
+    }
+
     private fun handleRealtimeCallEvent(event: RealtimeCallEvent) {
         val session = sessionState.value
         if (!session.isLoggedIn) return
@@ -1451,9 +1809,66 @@ class VibeChatViewModel(
 
     private fun handleCallInsert(call: CallRowDto, session: UserSessionPrefs) {
         if (isSignalFromMe(call.callerId, session)) return
-        if (!isSignalForMe(call.receiverId, session)) return
         val status = call.status.lowercase()
         val isTerminal = status in setOf("accepted", "declined", "rejected", "ended", "missed", "cancelled", "canceled")
+
+        if (call.isGroupCall) {
+            val roomId = call.roomId.orEmpty()
+            if (roomId.isBlank()) return
+            if (declinedGroupCallIds.contains(call.id)) return
+            if (status in setOf("declined", "rejected", "ended", "missed", "cancelled", "canceled")) return
+            val current = _callState.value
+            if (current.phase != CallPhase.IDLE && current.phase != CallPhase.ENDED) return
+
+            val convMatch = filteredConversations.value.firstOrNull { it.id == roomId }
+            val callerProfile = allProfiles.value.firstOrNull { it.id.equals(call.callerId, ignoreCase = true) }
+            val callerName = callerProfile?.displayName?.takeIf { it.isNotBlank() }
+                ?: callerProfile?.username?.takeIf { it.isNotBlank() }
+                ?: "A member"
+            val groupName = convMatch?.name?.takeIf { it.isNotBlank() } ?: "Group Call"
+            val groupColor = convMatch?.avatarColor?.takeIf { it.isNotBlank() } ?: "#0066E6"
+            val groupAvatar = convMatch?.avatarUri
+
+            callAutoDismissJob?.cancel()
+            isCurrentCallCaller = false
+            hasGroupCallBeenAnswered = status in setOf("accepted", "active", "connected")
+            _callState.value = ActiveCallUiState(
+                phase = CallPhase.INCOMING_RINGING,
+                callId = call.id,
+                roomId = roomId,
+                peerUserId = call.callerId,
+                peerName = callerName,
+                peerAvatarColor = groupColor,
+                peerAvatarUri = groupAvatar,
+                isVideo = call.isVideo,
+                isSpeakerOn = call.isVideo,
+                isGroupCall = true,
+                isStarter = false,
+                groupName = groupName,
+                participantNames = buildParticipantNameMap(roomId)
+            )
+            liveKitCallManager.startIncomingRingtone(vibrate = session.vibrationEnabled)
+            startRingingTimeout(call.id, isCaller = false)
+
+            viewModelScope.launch {
+                val profile = SupabaseChatService.fetchMyProfile(call.callerId).getOrNull()
+                if (profile != null && _callState.value.callId == call.id && _callState.value.phase != CallPhase.IDLE) {
+                    val label = profile.displayName.takeIf { it.isNotBlank() }
+                        ?: profile.username?.takeIf { it.isNotBlank() }
+                    if (label != null) {
+                        _callState.update { state ->
+                            state.copy(
+                                peerName = label,
+                                participantNames = state.participantNames + (call.callerId to label) + (call.callerId.lowercase() to label)
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if (!isSignalForMe(call.receiverId, session)) return
         if (isTerminal) return
         if (_blockedUserIds.value.contains(call.callerId)) return
 
@@ -1511,6 +1926,33 @@ class VibeChatViewModel(
     private fun handleCallUpdate(call: CallRowDto) {
         val current = _callState.value
         if (shouldIgnoreCallUpdate(current.callId, current.phase, call.id)) return
+        if (current.isGroupCall || call.isGroupCall) {
+            when (call.status.lowercase()) {
+                "accepted", "active", "connected" -> {
+                    hasGroupCallBeenAnswered = true
+                    callTimeoutJob?.cancel()
+                    if (current.isStarter && current.phase == CallPhase.OUTGOING_RINGING) {
+                        liveKitCallManager.stopRingtone()
+                        _callState.update {
+                            it.copy(
+                                phase = if (liveKitCallManager.hasRemoteParticipant.value) CallPhase.CONNECTED else CallPhase.CONNECTING,
+                                statusNote = null
+                            )
+                        }
+                        if (liveKitCallManager.hasRemoteParticipant.value) {
+                            startCallTimer(call.id)
+                        }
+                    }
+                }
+                "declined", "rejected" -> Unit // Decline only closes the decliner's own screen
+                "ended", "cancelled", "canceled" -> finishCallUi("Call ended")
+                "missed" -> {
+                    val amCaller = current.isStarter || isSignalFromMe(call.callerId, sessionState.value)
+                    finishCallUi(resolveMissedCallScreenNote(isCaller = amCaller))
+                }
+            }
+            return
+        }
         when (call.status.lowercase()) {
             "accepted", "active", "connected" -> {
                 callTimeoutJob?.cancel()
@@ -1546,6 +1988,24 @@ class VibeChatViewModel(
         callTimeoutJob?.cancel()
         _callState.update { it.copy(phase = CallPhase.CONNECTING, statusNote = "Connecting…") }
 
+        if (current.isGroupCall) {
+            // Non-starters join via existing livekit-token function without modifying calls.status
+            viewModelScope.launch {
+                val connectRes = connectToLiveKitForCall(
+                    callId = current.callId,
+                    isVideo = current.isVideo,
+                    speakerOn = current.isSpeakerOn,
+                    micMuted = current.isMicMuted,
+                    cameraOff = current.isCameraOff
+                )
+                connectRes.onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Could not join group call")
+                    finishCallUi(err.localizedMessage ?: "Connection failed")
+                }
+            }
+            return
+        }
+
         viewModelScope.launch {
             patchLocalCallStatus(current.callId, SupabaseCallService.STATUS_ACCEPTED)
             SupabaseCallService.updateCallStatus(current.callId, SupabaseCallService.STATUS_ACCEPTED)
@@ -1575,6 +2035,13 @@ class VibeChatViewModel(
         val current = _callState.value
         if (current.phase == CallPhase.IDLE) return
         val callId = current.callId
+        if (current.isGroupCall) {
+            if (callId.isNotBlank()) {
+                declinedGroupCallIds.add(callId)
+            }
+            finishCallUi("Declined")
+            return
+        }
         finishCallUi("Declined")
         if (callId.isNotBlank()) {
             patchLocalCallStatus(callId, SupabaseCallService.STATUS_DECLINED)
@@ -1589,6 +2056,29 @@ class VibeChatViewModel(
         val current = _callState.value
         if (current.phase == CallPhase.IDLE) return
         val callId = current.callId
+        if (current.isGroupCall) {
+            if (current.isStarter) {
+                val wasUnansweredRinging = !hasGroupCallBeenAnswered && current.phase == CallPhase.OUTGOING_RINGING
+                val targetStatus = if (wasUnansweredRinging) {
+                    SupabaseCallService.STATUS_MISSED
+                } else {
+                    SupabaseCallService.STATUS_ENDED
+                }
+                val effectiveNote = if (wasUnansweredRinging && statusNote == "Call ended") "No answer" else statusNote
+                finishCallUi(effectiveNote)
+                if (callId.isNotBlank()) {
+                    patchLocalCallStatus(callId, targetStatus)
+                    viewModelScope.launch {
+                        SupabaseCallService.updateCallStatus(callId, targetStatus)
+                            .onSuccess { updated -> if (updated != null) upsertCallHistoryRow(updated) }
+                    }
+                }
+            } else {
+                // Non-starter leaves without modifying call status
+                finishCallUi("Left call")
+            }
+            return
+        }
         // If the caller hangs up while still ringing, persist "missed" instead of "ended"
         val wasCallerRinging = isCurrentCallCaller && current.phase == CallPhase.OUTGOING_RINGING
         val targetStatus = if (wasCallerRinging) {
@@ -1704,6 +2194,28 @@ class VibeChatViewModel(
                 onSuccess()
             }.onFailure { err ->
                 showBanner(err.localizedMessage ?: "Sign in failed")
+            }
+        }
+    }
+
+    fun verifySignInAndRequestOtp(
+        identifier: String,
+        password: String,
+        onVerificationSent: (String) -> Unit
+    ) {
+        if (identifier.isBlank() || password.isBlank()) {
+            showBanner("Please enter your email or username and password")
+            return
+        }
+        viewModelScope.launch {
+            _isAuthLoading.value = true
+            val result = repository.verifyPasswordAndSendSignInOtp(identifier, password)
+            _isAuthLoading.value = false
+            result.onSuccess { verifiedEmail ->
+                showBanner("Verification code sent to $verifiedEmail! Please check your email inbox.")
+                onVerificationSent(verifiedEmail)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Invalid email or password")
             }
         }
     }
@@ -2127,6 +2639,21 @@ class VibeChatViewModel(
         _activeConversationMessages.value = emptyList()
         _blockedUserIds.value = emptySet()
         _editedMessageIds.value = emptySet()
+        _communities.value = emptyList()
+        _activeCommunityDetail.value = null
+        _isLoadingCommunities.value = false
+        _isLoadingCommunityDetail.value = false
+        _isSubmittingCommunityAction.value = false
+        _announcementRoomIds.value = emptySet()
+        _adminAnnouncementRoomIds.value = emptySet()
+        _channels.value = emptyList()
+        _channelRoomIds.value = emptySet()
+        _adminChannelRoomIds.value = emptySet()
+        _isLoadingChannels.value = false
+        _channelSearchQuery.value = ""
+        _channelSearchResults.value = emptyList()
+        _isSearchingChannels.value = false
+        _isSubmittingChannelAction.value = false
         _isStatusLoading.value = false
         _isPostingStatus.value = false
         _statusError.value = null
@@ -2264,6 +2791,11 @@ class VibeChatViewModel(
 
     fun setChatFilter(filter: ChatFilterType) {
         _selectedChatFilter.value = filter
+        if (filter == ChatFilterType.COMMUNITIES) {
+            loadCommunities()
+        } else if (filter == ChatFilterType.CHANNELS) {
+            loadChannels()
+        }
     }
 
     /**
@@ -2496,6 +3028,13 @@ class VibeChatViewModel(
 
     fun sendTextMessage(text: String, messageType: String = "TEXT", mediaUri: String? = null) {
         val convId = _activeConversationId.value ?: return
+        if (!canPostInRoom(convId)) {
+            showBanner(
+                if (isChannelRoom(convId)) "Only the channel admin can post in this channel"
+                else "Only admins can post in Announcements"
+            )
+            return
+        }
         val cleanText = text.trim()
         if (cleanText.isEmpty() && mediaUri == null) return
 
@@ -2575,6 +3114,13 @@ class VibeChatViewModel(
 
     fun sendVoiceMessage(filePath: String?, durationSec: Int, waveformCsv: String) {
         val convId = _activeConversationId.value ?: return
+        if (!canPostInRoom(convId)) {
+            showBanner(
+                if (isChannelRoom(convId)) "Only the channel admin can post in this channel"
+                else "Only admins can post in Announcements"
+            )
+            return
+        }
         val session = sessionState.value
         val myCanonical = com.example.data.remote.SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email)
         val conv = _activeConversation.value
@@ -2693,6 +3239,14 @@ class VibeChatViewModel(
         messageType: String
     ) {
         val convId = _activeConversationId.value ?: return
+        if (!canPostInRoom(convId)) {
+            showBanner(
+                if (isChannelRoom(convId)) "Only the channel admin can post in this channel"
+                else "Only admins can post in Announcements"
+            )
+            runCatching { java.io.File(localFilePath).delete() }
+            return
+        }
         val session = sessionState.value
         val myCanonical = com.example.data.remote.SupabaseAuthRegistry.resolveCanonicalUserId(session.userId, session.email)
         val conv = _activeConversation.value
@@ -3007,6 +3561,27 @@ class VibeChatViewModel(
         }
     }
 
+    fun loadGroupCandidateProfiles() {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return
+        viewModelScope.launch {
+            _isLoadingDirectoryProfiles.value = true
+            val selfUuid = SupabaseChatService.resolveSelfUuid(session.userId)
+            val selfIds = buildSet {
+                add(session.userId)
+                if (!selfUuid.isNullOrBlank()) add(selfUuid)
+            }
+            SupabaseChatService.fetchAllChatProfiles(excludeSelfIds = selfIds)
+                .onSuccess { profiles ->
+                    _directoryProfiles.value = profiles
+                }
+                .onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Couldn't load members")
+                }
+            _isLoadingDirectoryProfiles.value = false
+        }
+    }
+
     fun createNewGroup(
         groupName: String,
         description: String,
@@ -3018,11 +3593,20 @@ class VibeChatViewModel(
             showBanner("Please enter a group name")
             return
         }
+        if (memberIds.isEmpty()) {
+            showBanner("Please select at least one member")
+            return
+        }
         val session = sessionState.value
-        val uid = session.userId.ifBlank { "user_me" }
+        val uid = session.userId
         val uName = session.displayName.ifBlank { "You" }
+        if (uid.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to create a group")
+            return
+        }
         viewModelScope.launch {
-            val convId = repository.createGroupConversation(
+            _isCreatingGroup.value = true
+            val result = repository.createGroupConversation(
                 currentUserId = uid,
                 currentUserName = uName,
                 groupName = groupName,
@@ -3030,9 +3614,14 @@ class VibeChatViewModel(
                 avatarColor = avatarColor,
                 memberIds = memberIds
             )
-            openConversation(convId)
-            showBanner("Group \"${groupName.trim()}\" created!")
-            onGroupCreated(convId)
+            _isCreatingGroup.value = false
+            result.onSuccess { convId ->
+                openConversation(convId)
+                showBanner("Group \"${groupName.trim()}\" created!")
+                onGroupCreated(convId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not create group")
+            }
         }
     }
 
@@ -3045,6 +3634,535 @@ class VibeChatViewModel(
         viewModelScope.launch {
             repository.updateGroupInfo(conversationId, name, description, participantIds)
             showBanner("Group details updated")
+        }
+    }
+
+    // --- Communities & Channels Access Rules ---
+
+    fun canPostInRoom(roomId: String?): Boolean {
+        if (roomId.isNullOrBlank()) return true
+        if (_channelRoomIds.value.contains(roomId)) {
+            return _adminChannelRoomIds.value.contains(roomId)
+        }
+        if (_announcementRoomIds.value.contains(roomId)) {
+            return _adminAnnouncementRoomIds.value.contains(roomId)
+        }
+        return true
+    }
+
+    fun canCallInRoom(roomId: String?): Boolean {
+        if (roomId.isNullOrBlank()) return true
+        if (_channelRoomIds.value.contains(roomId)) return false
+        if (_announcementRoomIds.value.contains(roomId)) {
+            return _adminAnnouncementRoomIds.value.contains(roomId)
+        }
+        return true
+    }
+
+    fun canPostOrCallInRoom(roomId: String?): Boolean =
+        canPostInRoom(roomId) && canCallInRoom(roomId)
+
+    fun isChannelRoom(roomId: String?): Boolean =
+        !roomId.isNullOrBlank() && _channelRoomIds.value.contains(roomId)
+
+    fun isChannelAdmin(roomId: String?): Boolean =
+        !roomId.isNullOrBlank() && _adminChannelRoomIds.value.contains(roomId)
+
+    fun isAnnouncementRoom(roomId: String?): Boolean =
+        !roomId.isNullOrBlank() && _announcementRoomIds.value.contains(roomId)
+
+    // --- Channels ---
+
+    fun setChannelSearchQuery(query: String) {
+        _channelSearchQuery.value = query
+    }
+
+    fun loadChannels() {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return
+        viewModelScope.launch {
+            _isLoadingChannels.value = true
+            val res = com.example.data.remote.SupabaseChannelService.fetchMyChannels(session.userId)
+            res.onSuccess { list ->
+                _channels.value = list
+                val ids = list.map { it.roomId }.toSet()
+                val adminIds = list.filter { it.isAdmin }.map { it.roomId }.toSet()
+                _channelRoomIds.value = ids
+                _adminChannelRoomIds.value = adminIds
+                _channelSearchResults.update { results ->
+                    results.map { ch ->
+                        ch.copy(
+                            isFollowing = ids.contains(ch.roomId),
+                            isAdmin = adminIds.contains(ch.roomId) || ch.isAdmin
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (_selectedChatFilter.value == ChatFilterType.CHANNELS) {
+                    showBanner(err.localizedMessage ?: "Failed to load channels")
+                }
+            }
+            _isLoadingChannels.value = false
+        }
+    }
+
+    fun searchChannels(query: String) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return
+        _channelSearchQuery.value = query
+        viewModelScope.launch {
+            _isSearchingChannels.value = true
+            val res = com.example.data.remote.SupabaseChannelService.searchChannels(
+                query = query,
+                followedRoomIds = _channelRoomIds.value,
+                adminRoomIds = _adminChannelRoomIds.value
+            )
+            res.onSuccess { list ->
+                _channelSearchResults.value = list
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Failed to search channels")
+            }
+            _isSearchingChannels.value = false
+        }
+    }
+
+    fun createChannel(
+        name: String,
+        description: String,
+        onCreated: (String) -> Unit
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) {
+            showBanner("Please enter a channel name")
+            return
+        }
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to create a channel")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingChannelAction.value = true
+            val res = com.example.data.remote.SupabaseChannelService.createChannel(cleanName, description)
+            res.onSuccess { roomId ->
+                val newChannel = com.example.data.remote.ChannelDto(
+                    roomId = roomId,
+                    name = cleanName,
+                    description = description.trim(),
+                    isChannel = true,
+                    isFollowing = true,
+                    isAdmin = true,
+                    createdAtMillis = System.currentTimeMillis()
+                )
+                _channels.update { listOf(newChannel) + it.filterNot { c -> c.roomId == roomId } }
+                _channelRoomIds.value = _channelRoomIds.value + roomId
+                _adminChannelRoomIds.value = _adminChannelRoomIds.value + roomId
+                repository.ensureChannelConversation(
+                    roomId = roomId,
+                    channelName = cleanName,
+                    description = description.trim(),
+                    currentUserId = session.userId
+                )
+                openConversation(roomId)
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                showBanner("Channel \"$cleanName\" created!")
+                onCreated(roomId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not create channel")
+            }
+            _isSubmittingChannelAction.value = false
+        }
+    }
+
+    fun followChannel(
+        channel: com.example.data.remote.ChannelDto,
+        onFollowed: (String) -> Unit = {}
+    ) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to follow channels")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingChannelAction.value = true
+            val res = com.example.data.remote.SupabaseChannelService.followChannel(channel.roomId)
+            res.onSuccess {
+                val followed = channel.copy(isFollowing = true)
+                _channels.update { listOf(followed) + it.filterNot { c -> c.roomId == channel.roomId } }
+                _channelRoomIds.value = _channelRoomIds.value + channel.roomId
+                _channelSearchResults.update { results ->
+                    results.map { if (it.roomId == channel.roomId) it.copy(isFollowing = true) else it }
+                }
+                repository.ensureChannelConversation(
+                    roomId = channel.roomId,
+                    channelName = channel.name,
+                    description = channel.description,
+                    currentUserId = session.userId
+                )
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                showBanner("Following ${channel.name}")
+                onFollowed(channel.roomId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not follow channel")
+            }
+            _isSubmittingChannelAction.value = false
+        }
+    }
+
+    fun unfollowChannel(
+        roomId: String,
+        onUnfollowed: () -> Unit = {}
+    ) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in first")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingChannelAction.value = true
+            val res = com.example.data.remote.SupabaseChannelService.unfollowChannel(roomId)
+            res.onSuccess {
+                _channels.update { it.filterNot { c -> c.roomId == roomId } }
+                _channelRoomIds.value = _channelRoomIds.value - roomId
+                _adminChannelRoomIds.value = _adminChannelRoomIds.value - roomId
+                _channelSearchResults.update { results ->
+                    results.map { if (it.roomId == roomId) it.copy(isFollowing = false) else it }
+                }
+                if (_activeConversationId.value == roomId) {
+                    closeActiveConversation()
+                }
+                repository.removeChannelConversation(roomId)
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                showBanner("Unfollowed channel")
+                onUnfollowed()
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not unfollow channel")
+            }
+            _isSubmittingChannelAction.value = false
+        }
+    }
+
+    fun openChannel(
+        channel: com.example.data.remote.ChannelDto,
+        onReady: () -> Unit
+    ) {
+        val session = sessionState.value
+        viewModelScope.launch {
+            _channelRoomIds.value = _channelRoomIds.value + channel.roomId
+            if (channel.isAdmin) {
+                _adminChannelRoomIds.value = _adminChannelRoomIds.value + channel.roomId
+            }
+            repository.ensureChannelConversation(
+                roomId = channel.roomId,
+                channelName = channel.name,
+                description = channel.description,
+                currentUserId = session.userId
+            )
+            openConversation(channel.roomId)
+            onReady()
+        }
+    }
+
+    fun loadCommunities() {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return
+        viewModelScope.launch {
+            _isLoadingCommunities.value = true
+            val result = com.example.data.remote.SupabaseCommunityService.fetchMyCommunities(session.userId)
+            result.onSuccess { list ->
+                _communities.value = list
+                val (allAnn, adminAnn) = com.example.data.remote.SupabaseCommunityService.fetchAnnouncementAccessMap(
+                    currentUserId = session.userId,
+                    communities = list
+                )
+                _announcementRoomIds.value = _announcementRoomIds.value + allAnn
+                _adminAnnouncementRoomIds.value = (_adminAnnouncementRoomIds.value - allAnn) + adminAnn
+            }.onFailure { err ->
+                if (_selectedChatFilter.value == ChatFilterType.COMMUNITIES) {
+                    showBanner(err.localizedMessage ?: "Failed to load communities")
+                }
+            }
+            _isLoadingCommunities.value = false
+        }
+    }
+
+    fun openCommunity(communityId: String) {
+        val known = _communities.value.firstOrNull { it.id == communityId }
+        if (known != null) {
+            _activeCommunityDetail.value = com.example.data.remote.CommunityDetailPayload(
+                community = known,
+                rooms = emptyList(),
+                memberCount = known.memberCount
+            )
+        } else {
+            _activeCommunityDetail.value = null
+        }
+        refreshCommunityDetail(communityId)
+    }
+
+    fun refreshCommunityDetail(communityId: String) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) return
+        viewModelScope.launch {
+            _isLoadingCommunityDetail.value = true
+            val known = _communities.value.firstOrNull { it.id == communityId }
+            val result = com.example.data.remote.SupabaseCommunityService.fetchCommunityDetail(
+                communityId = communityId,
+                currentUserId = session.userId,
+                knownCommunity = known
+            )
+            result.onSuccess { payload ->
+                _activeCommunityDetail.value = payload
+                _communities.update { existing ->
+                    if (existing.any { it.id == payload.community.id }) {
+                        existing.map { if (it.id == payload.community.id) payload.community else it }
+                    } else {
+                        listOf(payload.community) + existing
+                    }
+                }
+                val annIds = payload.rooms.filter { it.isAnnouncement }.map { it.roomId }.toSet()
+                if (annIds.isNotEmpty()) {
+                    _announcementRoomIds.value = _announcementRoomIds.value + annIds
+                    if (payload.community.isAdmin) {
+                        _adminAnnouncementRoomIds.value = _adminAnnouncementRoomIds.value + annIds
+                    } else {
+                        _adminAnnouncementRoomIds.value = _adminAnnouncementRoomIds.value - annIds
+                    }
+                }
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Failed to load community")
+            }
+            _isLoadingCommunityDetail.value = false
+        }
+    }
+
+    fun closeCommunity() {
+        _activeCommunityDetail.value = null
+    }
+
+    fun createCommunity(
+        name: String,
+        description: String,
+        onCreated: (String) -> Unit
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) {
+            showBanner("Please enter a community name")
+            return
+        }
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to create a community")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingCommunityAction.value = true
+            val res = com.example.data.remote.SupabaseCommunityService.createCommunity(cleanName, description)
+            res.onSuccess { communityId ->
+                showBanner("Community \"$cleanName\" created!")
+                loadCommunities()
+                openCommunity(communityId)
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                onCreated(communityId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not create community")
+            }
+            _isSubmittingCommunityAction.value = false
+        }
+    }
+
+    fun joinCommunityByCode(
+        inviteCode: String,
+        onJoined: (String?) -> Unit
+    ) {
+        val cleanCode = inviteCode.trim()
+        if (cleanCode.isBlank()) {
+            showBanner("Please enter an invite code")
+            return
+        }
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to join a community")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingCommunityAction.value = true
+            val res = com.example.data.remote.SupabaseCommunityService.joinCommunity(cleanCode)
+            res.onSuccess { communityId ->
+                showBanner("Joined community!")
+                loadCommunities()
+                if (!communityId.isNullOrBlank()) {
+                    openCommunity(communityId)
+                }
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                onJoined(communityId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not join community")
+            }
+            _isSubmittingCommunityAction.value = false
+        }
+    }
+
+    fun createCommunityGroup(
+        communityId: String,
+        groupName: String,
+        onCreated: (String) -> Unit = {}
+    ) {
+        val cleanName = groupName.trim()
+        if (cleanName.isBlank()) {
+            showBanner("Please enter a group name")
+            return
+        }
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to add a group")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingCommunityAction.value = true
+            val res = com.example.data.remote.SupabaseCommunityService.createCommunityGroup(communityId, cleanName)
+            res.onSuccess { roomId ->
+                repository.ensureCommunityRoomConversation(
+                    roomId = roomId,
+                    roomName = cleanName,
+                    description = "",
+                    currentUserId = session.userId,
+                    isAnnouncement = false
+                )
+                refreshCommunityDetail(communityId)
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                showBanner("Group \"$cleanName\" added!")
+                onCreated(roomId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not add group")
+            }
+            _isSubmittingCommunityAction.value = false
+        }
+    }
+
+    fun joinCommunityGroup(
+        room: com.example.data.remote.CommunityRoomDto,
+        onJoined: (String) -> Unit
+    ) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in to join a group")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingCommunityAction.value = true
+            val res = com.example.data.remote.SupabaseCommunityService.joinCommunityGroup(room.roomId)
+            res.onSuccess {
+                repository.ensureCommunityRoomConversation(
+                    roomId = room.roomId,
+                    roomName = room.name,
+                    description = room.description,
+                    currentUserId = session.userId,
+                    isAnnouncement = room.isAnnouncement
+                )
+                refreshCommunityDetail(room.communityId)
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                showBanner("Joined ${room.name}")
+                openConversation(room.roomId)
+                onJoined(room.roomId)
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not join group")
+            }
+            _isSubmittingCommunityAction.value = false
+        }
+    }
+
+    fun openCommunityRoom(
+        room: com.example.data.remote.CommunityRoomDto,
+        onReady: () -> Unit
+    ) {
+        val session = sessionState.value
+        viewModelScope.launch {
+            if (room.isAnnouncement) {
+                _announcementRoomIds.value = _announcementRoomIds.value + room.roomId
+                val isAdmin = _activeCommunityDetail.value?.community?.let {
+                    it.id == room.communityId && it.isAdmin
+                } ?: false
+                if (isAdmin) {
+                    _adminAnnouncementRoomIds.value = _adminAnnouncementRoomIds.value + room.roomId
+                } else {
+                    _adminAnnouncementRoomIds.value = _adminAnnouncementRoomIds.value - room.roomId
+                }
+            }
+            repository.ensureCommunityRoomConversation(
+                roomId = room.roomId,
+                roomName = room.name,
+                description = room.description,
+                currentUserId = session.userId,
+                isAnnouncement = room.isAnnouncement
+            )
+            openConversation(room.roomId)
+            onReady()
+        }
+    }
+
+    fun leaveCommunity(
+        communityId: String,
+        onLeft: () -> Unit
+    ) {
+        val session = sessionState.value
+        if (session.userId.isBlank() || SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            showBanner("Please sign in first")
+            return
+        }
+        viewModelScope.launch {
+            _isSubmittingCommunityAction.value = true
+            val res = com.example.data.remote.SupabaseCommunityService.leaveCommunity(communityId)
+            res.onSuccess {
+                _communities.update { it.filterNot { c -> c.id == communityId } }
+                _activeCommunityDetail.value = null
+                repository.syncChatRoomsFromSupabase(
+                    currentUserId = session.userId,
+                    selfDisplayName = session.displayName,
+                    selfUsername = session.username,
+                    context = appContext
+                )
+                showBanner("Left community")
+                onLeft()
+            }.onFailure { err ->
+                showBanner(err.localizedMessage ?: "Could not leave community")
+            }
+            _isSubmittingCommunityAction.value = false
         }
     }
 

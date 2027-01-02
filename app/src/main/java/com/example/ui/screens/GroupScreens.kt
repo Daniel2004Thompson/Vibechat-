@@ -44,6 +44,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -71,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ConversationEntity
 import com.example.data.local.UserProfileEntity
+import com.example.data.remote.ChatProfileDto
 import com.example.ui.components.VibeAvatar
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.AvatarColors
@@ -79,6 +81,9 @@ import com.example.ui.theme.AvatarColors
 @Composable
 fun CreateGroupScreen(
     contacts: List<UserProfileEntity>,
+    directoryProfiles: List<ChatProfileDto> = emptyList(),
+    isLoadingProfiles: Boolean = false,
+    isCreating: Boolean = false,
     onBack: () -> Unit,
     onCreateGroup: (String, String, String, List<String>) -> Unit
 ) {
@@ -88,6 +93,26 @@ fun CreateGroupScreen(
     var description by rememberSaveable { mutableStateOf("") }
     var selectedColor by rememberSaveable { mutableStateOf(AvatarColors[2]) }
     val selectedMemberIds = remember { mutableStateListOf<String>() }
+
+    // Prefer Supabase chat_profiles (using user_id UUID); fallback to local UUID contacts if directory is empty
+    val candidateMembers = remember(directoryProfiles, contacts) {
+        if (directoryProfiles.isNotEmpty()) {
+            directoryProfiles.map { dto ->
+                val display = dto.displayName.ifBlank { dto.username.orEmpty() }.ifBlank { "Member" }
+                UserProfileEntity(
+                    id = dto.id,
+                    email = "",
+                    username = dto.username.orEmpty(),
+                    displayName = display,
+                    avatarColor = "#0066E6",
+                    avatarUri = dto.avatarUrl,
+                    statusText = "Available"
+                )
+            }
+        } else {
+            contacts.filter { com.example.data.remote.SupabaseChatService.isUuid(it.id) }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -130,15 +155,23 @@ fun CreateGroupScreen(
                         selectedMemberIds.toList()
                     )
                 },
-                enabled = groupName.isNotBlank(),
+                enabled = groupName.isNotBlank() && selectedMemberIds.isNotEmpty() && !isCreating,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .padding(end = 8.dp)
                     .testTag("confirm_create_group_button")
             ) {
-                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                if (isCreating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Create")
+                Text(if (isCreating) "Creating…" else "Create")
             }
         }
 
@@ -234,7 +267,7 @@ fun CreateGroupScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             selectedMemberIds.forEach { id ->
-                                val member = contacts.find { it.id == id }
+                                val member = candidateMembers.find { it.id == id }
                                 if (member != null) {
                                     InputChip(
                                         selected = true,
@@ -263,7 +296,29 @@ fun CreateGroupScreen(
                 )
             }
 
-            items(contacts, key = { it.id }) { contact ->
+            if (isLoadingProfiles && candidateMembers.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                    }
+                }
+            } else if (candidateMembers.isEmpty()) {
+                item {
+                    Text(
+                        text = "No members found yet. Ask others to sign in to VibeChat first.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                }
+            }
+
+            items(candidateMembers, key = { it.id }) { contact ->
                 val isChecked = selectedMemberIds.contains(contact.id)
                 Surface(
                     onClick = {

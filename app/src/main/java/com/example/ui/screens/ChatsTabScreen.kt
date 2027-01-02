@@ -115,7 +115,21 @@ fun ChatsTabScreen(
     onToggleMute: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onSupabaseBadgeClick: () -> Unit,
-    totalUnreadCount: Int? = null
+    totalUnreadCount: Int? = null,
+    communities: List<com.example.data.remote.CommunityDto> = emptyList(),
+    isLoadingCommunities: Boolean = false,
+    onNewCommunityClick: () -> Unit = {},
+    onJoinCommunityWithCodeClick: () -> Unit = {},
+    onRefreshCommunities: () -> Unit = {},
+    onOpenCommunity: (com.example.data.remote.CommunityDto) -> Unit = {},
+    channels: List<com.example.data.remote.ChannelDto> = emptyList(),
+    channelRoomIds: Set<String> = emptySet(),
+    channelConversationsByRoomId: Map<String, ConversationEntity> = emptyMap(),
+    isLoadingChannels: Boolean = false,
+    onNewChannelClick: () -> Unit = {},
+    onFindChannelsClick: () -> Unit = {},
+    onRefreshChannels: () -> Unit = {},
+    onOpenChannel: (com.example.data.remote.ChannelDto) -> Unit = {}
 ) {
     var actionDialogTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -302,6 +316,30 @@ fun ChatsTabScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            if (selectedFilter == ChatFilterType.COMMUNITIES) {
+                CommunitiesListSection(
+                    communities = communities,
+                    searchQuery = searchQuery,
+                    isLoading = isLoadingCommunities,
+                    onNewCommunityClick = onNewCommunityClick,
+                    onJoinWithCodeClick = onJoinCommunityWithCodeClick,
+                    onRefreshClick = onRefreshCommunities,
+                    onOpenCommunity = onOpenCommunity,
+                    modifier = Modifier.weight(1f)
+                )
+            } else if (selectedFilter == ChatFilterType.CHANNELS) {
+                ChannelsListSection(
+                    channels = channels,
+                    conversationByRoomId = channelConversationsByRoomId,
+                    searchQuery = searchQuery,
+                    isLoading = isLoadingChannels,
+                    onNewChannelClick = onNewChannelClick,
+                    onFindChannelsClick = onFindChannelsClick,
+                    onRefreshClick = onRefreshChannels,
+                    onOpenChannel = onOpenChannel,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
             // Find User by Exact Username (Privacy-First RPC Lookup)
             ExactUsernameSearchCard(
                 searchState = exactUserSearchState,
@@ -470,8 +508,8 @@ fun ChatsTabScreen(
                                     avatarColorHex = itemAvatarColor,
                                     avatarUri = itemAvatarUri,
                                     size = 52.dp,
-                                    isOnline = isPeerOnline,
-                                    showOnlineIndicator = !conv.isGroup,
+                                    isOnline = isPeerOnline && !channelRoomIds.contains(conv.id),
+                                    showOnlineIndicator = !conv.isGroup && !channelRoomIds.contains(conv.id),
                                     isGroup = conv.isGroup
                                 )
 
@@ -656,6 +694,7 @@ fun ChatsTabScreen(
                         }
                     }
                 }
+            }
             }
         }
 

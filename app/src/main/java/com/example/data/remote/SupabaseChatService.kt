@@ -40,6 +40,7 @@ data class ChatRoomSummaryDto(
     val otherAvatarUrl: String? = null,
     val otherAvatarLoaded: Boolean = false,
     val isGroup: Boolean,
+    val isChannel: Boolean = false,
     val lastMessageId: String,
     val lastMessageBody: String,
     val lastMessageSenderId: String?,
@@ -60,7 +61,9 @@ data class VisibleRoomsSyncResult(
     val hiddenIds: Set<String> = emptySet(),
     val latestCursorMillis: Long = 0L,
     val hasMoreOlderByRoom: Map<String, Boolean> = emptyMap(),
-    val exactUnreadCountsByRoom: Map<String, Int> = emptyMap()
+    val exactUnreadCountsByRoom: Map<String, Int> = emptyMap(),
+    val memberIdsByRoom: Map<String, List<String>> = emptyMap(),
+    val profilesById: Map<String, ChatProfileDto> = emptyMap()
 )
 
 data class ChatMessageRowDto(
@@ -465,6 +468,55 @@ object SupabaseChatService {
             }
         }
 
+    /**
+     * Fetches selectable users from public.chat_profiles using their user_id UUID.
+     */
+    suspend fun fetchAllChatProfiles(
+        excludeSelfIds: Set<String> = emptySet(),
+        limit: Int = 200
+    ): Result<List<ChatProfileDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Not signed in"))
+        }
+        try {
+            val safeLimit = limit.coerceIn(1, 500)
+            val (code, body) = execute(buildRequest("/rest/v1/chat_profiles?select=*&limit=$safeLimit"))
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Failed to load profiles")))
+            }
+            val normalizedExclude = excludeSelfIds
+                .map { it.trim().lowercase() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val arr = JSONArray(body.ifBlank { "[]" })
+            val profiles = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val uid = extractProfileUuid(obj)
+                        ?: obj.optString("user_id").ifBlank { obj.optString("id") }.trim()
+                    if (!isUuid(uid)) continue
+                    if (normalizedExclude.contains(uid.lowercase())) continue
+                    val uname = obj.optString("username").takeIf { it.isNotBlank() && it != "null" }
+                    val dName = obj.optString("display_name")
+                        .ifBlank { obj.optString("full_name") }
+                        .ifBlank { uname ?: "User" }
+                    add(
+                        ChatProfileDto(
+                            id = uid,
+                            username = uname,
+                            displayName = dName,
+                            avatarUrl = parseAvatarUrl(obj)
+                        )
+                    )
+                }
+            }.distinctBy { it.id.lowercase() }
+                .sortedBy { it.displayName.lowercase() }
+            Result.success(profiles)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun parseAvatarUrl(obj: JSONObject): String? {
         if (!obj.has("avatar_url") || obj.isNull("avatar_url")) return null
         val raw = obj.optString("avatar_url").trim()
@@ -576,6 +628,51 @@ object SupabaseChatService {
         }
     }
 
+    /**
+     * Calls RPC create_group_chat(p_name, p_member_ids) using member user_id UUIDs from chat_profiles
+     * and returns the created group room UUID.
+     */
+    suspend fun createGroupChat(
+        name: String,
+        memberIds: List<String>
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to create a group"))
+        }
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) {
+            return@withContext Result.failure(Exception("Group name is required"))
+        }
+        val validMembers = memberIds
+            .map { it.trim() }
+            .filter { isUuid(it) }
+            .distinctBy { it.lowercase() }
+        if (validMembers.isEmpty()) {
+            return@withContext Result.failure(Exception("Please select at least one member with a valid profile"))
+        }
+        try {
+            val idsArray = JSONArray().apply { validMembers.forEach { put(it) } }
+            val payload = JSONObject()
+                .put("p_name", cleanName)
+                .put("p_member_ids", idsArray)
+                .toString()
+            val (code, body) = execute(
+                buildRequest("/rest/v1/rpc/create_group_chat", method = "POST", jsonBody = payload)
+            )
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception(extractError(code, body, "Could not create group")))
+            }
+            val roomId = parseRoomIdResponse(body)
+            if (roomId.isNullOrBlank() || !isUuid(roomId)) {
+                Result.failure(Exception("Group was created, but no valid room UUID was returned by create_group_chat."))
+            } else {
+                Result.success(roomId)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun parseRoomIdResponse(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isBlank() || trimmed == "null") return null
@@ -587,6 +684,7 @@ object SupabaseChatService {
             return obj.optString("room_id")
                 .ifBlank { obj.optString("id") }
                 .ifBlank { obj.optString("start_chat_by_username") }
+                .ifBlank { obj.optString("create_group_chat") }
                 .takeIf { it.isNotBlank() && it != "null" }
         }
         if (trimmed.startsWith("[")) {
@@ -597,6 +695,7 @@ object SupabaseChatService {
                 is String -> first.takeIf { it.isNotBlank() }
                 is JSONObject -> first.optString("room_id")
                     .ifBlank { first.optString("id") }
+                    .ifBlank { first.optString("create_group_chat") }
                     .takeIf { it.isNotBlank() && it != "null" }
                 else -> first.toString().takeIf { it.isNotBlank() }
             }
@@ -1149,7 +1248,8 @@ object SupabaseChatService {
 
     private data class MyMemberLookup(
         val roomIds: Set<String>,
-        val selfLastReadByRoom: Map<String, Long>
+        val selfLastReadByRoom: Map<String, Long>,
+        val succeeded: Boolean = false
     )
 
     /**
@@ -1206,6 +1306,7 @@ object SupabaseChatService {
             runCatching {
                 val (code, body) = execute(buildRequest("/rest/v1/chat_members?select=*"))
                 if (code in 200..299) {
+                    anySucceeded = true
                     val arr = JSONArray(body.ifBlank { "[]" })
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
@@ -1226,7 +1327,7 @@ object SupabaseChatService {
             }
         }
 
-        return MyMemberLookup(roomIds = roomIds, selfLastReadByRoom = selfLastReadByRoom)
+        return MyMemberLookup(roomIds = roomIds, selfLastReadByRoom = selfLastReadByRoom, succeeded = anySucceeded)
     }
 
     private fun fetchExactUnreadCount(roomId: String, selfIds: Set<String>, lastReadAtMillis: Long?): Int? {
@@ -1305,7 +1406,7 @@ object SupabaseChatService {
                         SyncProfiler.measure("chat_hidden") { fetchHiddenMessageIds().getOrDefault(emptySet()) }
                     }
                     val membersDeferred = async {
-                        SyncProfiler.measure("chat_members_self") { runCatching { fetchMyMemberRows(selfIds) }.getOrDefault(MyMemberLookup(emptySet(), emptyMap())) }
+                        SyncProfiler.measure("chat_members_self") { runCatching { fetchMyMemberRows(selfIds) }.getOrDefault(MyMemberLookup(emptySet(), emptyMap(), succeeded = false)) }
                     }
                     val msgsDeferred = async {
                         if (isIncremental) {
@@ -1374,7 +1475,12 @@ object SupabaseChatService {
                     return@withContext Result.failure(Exception(bulkError ?: "Failed to load chats"))
                 }
 
-                val targetRoomIds = (groupedByRoom.keys + memberRoomIds).toSet()
+                // Only include rooms the current user has actually joined when chat_members lookup succeeded.
+                val targetRoomIds = if (memberLookup.succeeded) {
+                    memberRoomIds.toSet()
+                } else {
+                    (groupedByRoom.keys + memberRoomIds).toSet()
+                }
                 if (targetRoomIds.isEmpty()) {
                     return@withContext Result.success(
                         VisibleRoomsSyncResult(
@@ -1387,10 +1493,10 @@ object SupabaseChatService {
                     )
                 }
 
-                // Step 2: Fetch room metadata and peer metadata in parallel (reusing selfLastReadByRoom!)
-                val roomsToInspect = if (isIncremental) groupedByRoom.keys.toSet() else targetRoomIds
+                // Step 2: Fetch room metadata and peer/member metadata in parallel (reusing selfLastReadByRoom!)
+                val roomsToInspect = targetRoomIds
                 val (roomMeta, peerMeta) = if (roomsToInspect.isEmpty()) {
-                    emptyMap<String, Pair<String?, Boolean>>() to PeerRoomsMetadata(
+                    emptyMap<String, RoomMetaDto>() to PeerRoomsMetadata(
                         profilesByRoom = emptyMap(),
                         lastReadAtByRoom = emptyMap(),
                         selfLastReadAtByRoom = memberLookup.selfLastReadByRoom
@@ -1448,7 +1554,19 @@ object SupabaseChatService {
                     .filter { it.isNotBlank() }
                     .toSet()
 
-                val summaries = groupedByRoom.mapNotNull { (roomId, msgs) ->
+                val allSummaryRoomIds = if (isIncremental) {
+                    val changedJoined = if (memberLookup.succeeded) {
+                        groupedByRoom.keys.filter { memberRoomIds.contains(it) }
+                    } else {
+                        groupedByRoom.keys
+                    }
+                    (changedJoined + memberRoomIds.filter { roomMeta[it]?.isGroup == true || roomMeta[it]?.isChannel == true }).toSet()
+                } else {
+                    targetRoomIds
+                }
+
+                val summaries = allSummaryRoomIds.mapNotNull { roomId ->
+                    val msgs = groupedByRoom[roomId].orEmpty()
                     val nonEmpty = msgs.filter {
                         it.isDeleted ||
                             it.body.isNotBlank() ||
@@ -1457,30 +1575,34 @@ object SupabaseChatService {
                             it.messageType == "FILE" ||
                             !it.mediaPath.isNullOrBlank()
                     }
-                    if (nonEmpty.isEmpty()) return@mapNotNull null
-
-                    val latest = nonEmpty.maxByOrNull { it.createdAtMillis } ?: return@mapNotNull null
-                    val peer = peerInfoByRoom[roomId]
                     val meta = roomMeta[roomId]
-                    val isGroup = meta?.second ?: false
+                    val isChannel = meta?.isChannel ?: false
+                    val isGroup = (meta?.isGroup ?: false) && !isChannel
+                    val isGroupOrChannel = isGroup || isChannel
+                    if (nonEmpty.isEmpty() && !isGroupOrChannel) return@mapNotNull null
+
+                    val latest = nonEmpty.maxByOrNull { it.createdAtMillis }
+                    val peer = peerInfoByRoom[roomId]
                     val peerLabel = peer?.displayName
                         ?.takeIf { it.isNotBlank() && !it.equals("Chat", ignoreCase = true) }
                         ?: peer?.username?.takeIf { it.isNotBlank() }
-                    val safeRoomMetaName = meta?.first
+                    val safeRoomMetaName = meta?.name
                         ?.takeIf {
                             it.isNotBlank() &&
-                                (isGroup || !normalizedSelfLabels.contains(it.trim().removePrefix("@").lowercase()))
+                                (isGroupOrChannel || !normalizedSelfLabels.contains(it.trim().removePrefix("@").lowercase()))
                         }
                     val peerId = peer?.id
                     val isPeerDeleted = isDeletedPeer(
-                        isGroup = isGroup,
+                        isGroup = isGroupOrChannel,
                         profileQuerySucceeded = peerMeta.profileQuerySucceeded,
                         peerId = peerId,
                         selfIds = selfIds,
                         loadedProfileIds = loadedProfileIds
                     )
-                    val displayName = if (isGroup) {
-                        safeRoomMetaName ?: peerLabel ?: "Group Chat"
+                    val displayName = if (isChannel) {
+                        safeRoomMetaName ?: "Channel"
+                    } else if (isGroup) {
+                        safeRoomMetaName ?: "Group Chat"
                     } else if (isPeerDeleted) {
                         DELETED_ACCOUNT_LABEL
                     } else {
@@ -1488,25 +1610,28 @@ object SupabaseChatService {
                     }
                     val myLastReadAt = selfLastReadByRoom[roomId]
                     val unread = exactUnreadCountsByRoom[roomId]
-                        ?: computeUnreadCount(nonEmpty, selfIds, myLastReadAt)
-                    val fallbackPeerId = peer?.id
-                        ?: nonEmpty.firstOrNull {
-                            it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase())
-                        }?.senderId
+                        ?: if (nonEmpty.isNotEmpty()) computeUnreadCount(nonEmpty, selfIds, myLastReadAt) else 0
+                    val fallbackPeerId = if (isGroupOrChannel) null else (
+                        peer?.id
+                            ?: nonEmpty.firstOrNull {
+                                it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase())
+                            }?.senderId
+                        )
 
                     ChatRoomSummaryDto(
                         roomId = roomId,
                         name = displayName,
                         otherUserId = fallbackPeerId,
-                        otherUsername = if (isPeerDeleted) null else peer?.username,
-                        otherAvatarUrl = if (isPeerDeleted) null else peer?.avatarUrl,
-                        otherAvatarLoaded = if (isPeerDeleted) true else (peer?.id?.lowercase()?.let { loadedProfileIds.contains(it) } == true),
+                        otherUsername = if (isGroupOrChannel || isPeerDeleted) null else peer?.username,
+                        otherAvatarUrl = if (isGroupOrChannel || isPeerDeleted) null else peer?.avatarUrl,
+                        otherAvatarLoaded = if (isGroupOrChannel) false else if (isPeerDeleted) true else (peer?.id?.lowercase()?.let { loadedProfileIds.contains(it) } == true),
                         isGroup = isGroup,
-                        lastMessageId = latest.id,
-                        lastMessageBody = formatMessagePreview(latest),
-                        lastMessageSenderId = latest.senderId,
-                        lastMessageCreatedAtMillis = latest.createdAtMillis,
-                        lastMessageStatus = latest.deliveryStatus,
+                        isChannel = isChannel,
+                        lastMessageId = latest?.id.orEmpty(),
+                        lastMessageBody = if (latest != null) formatMessagePreview(latest) else if (isChannel) "Channel created" else "Group created",
+                        lastMessageSenderId = latest?.senderId,
+                        lastMessageCreatedAtMillis = latest?.createdAtMillis ?: meta?.createdAtMillis ?: syncStartedAtMs,
+                        lastMessageStatus = latest?.deliveryStatus ?: "SENT",
                         visibleMessageCount = nonEmpty.size,
                         unreadCount = unread,
                         myLastReadAtMillis = myLastReadAt,
@@ -1528,7 +1653,9 @@ object SupabaseChatService {
                         hiddenIds = hiddenIds,
                         latestCursorMillis = maxOf(syncStartedAtMs, latestServerMs),
                         hasMoreOlderByRoom = hasMoreOlderByRoom,
-                        exactUnreadCountsByRoom = exactUnreadCountsByRoom
+                        exactUnreadCountsByRoom = exactUnreadCountsByRoom,
+                        memberIdsByRoom = peerMeta.memberIdsByRoom,
+                        profilesById = peerMeta.profilesById
                     )
                 )
             } catch (e: Exception) {
@@ -1545,7 +1672,14 @@ object SupabaseChatService {
         return ids
     }
 
-    private fun fetchRoomNames(roomIds: Set<String>): Map<String, Pair<String?, Boolean>> {
+    private data class RoomMetaDto(
+        val name: String?,
+        val isGroup: Boolean,
+        val isChannel: Boolean = false,
+        val createdAtMillis: Long? = null
+    )
+
+    private fun fetchRoomNames(roomIds: Set<String>): Map<String, RoomMetaDto> {
         if (roomIds.isEmpty()) return emptyMap()
         return try {
             val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
@@ -1559,9 +1693,10 @@ object SupabaseChatService {
                     val name = obj.optString("name")
                         .ifBlank { obj.optString("title") }
                         .takeIf { it.isNotBlank() && it != "null" }
-                    val isGroup = obj.optBoolean("is_group", false) ||
-                        obj.optString("type").equals("group", ignoreCase = true)
-                    put(id, name to isGroup)
+                    val isChannel = obj.optBoolean("is_channel", false)
+                    val isGroup = obj.optBoolean("is_group", false) && !isChannel
+                    val createdMs = parseTimestampMillisOrNull(obj.optString("created_at"))
+                    put(id, RoomMetaDto(name = name, isGroup = isGroup, isChannel = isChannel, createdAtMillis = createdMs))
                 }
             }
         } catch (_: Exception) {
@@ -1574,7 +1709,9 @@ object SupabaseChatService {
         val lastReadAtByRoom: Map<String, Long>,
         val selfLastReadAtByRoom: Map<String, Long> = emptyMap(),
         val loadedProfileIds: Set<String> = emptySet(),
-        val profileQuerySucceeded: Boolean = false
+        val profileQuerySucceeded: Boolean = false,
+        val memberIdsByRoom: Map<String, List<String>> = emptyMap(),
+        val profilesById: Map<String, ChatProfileDto> = emptyMap()
     )
 
     internal const val DELETED_ACCOUNT_LABEL = "Deleted account"
@@ -1641,6 +1778,7 @@ object SupabaseChatService {
         val selfIds = collectSelfUserIds(currentUserId)
         return try {
             val peerIdByRoom = mutableMapOf<String, String>()
+            val memberIdsSetByRoom = mutableMapOf<String, LinkedHashSet<String>>()
             val lastReadByRoom = mutableMapOf<String, Long>()
             val selfLastReadByRoom = initialSelfLastReadByRoom.toMutableMap()
             val inList = roomIds.joinToString(",") { encodeQueryValue(it) }
@@ -1652,6 +1790,7 @@ object SupabaseChatService {
                     val roomId = obj.optString("room_id")
                     val memberId = obj.optString("user_id").ifBlank { obj.optString("member_id") }
                     if (roomId.isNotBlank() && memberId.isNotBlank()) {
+                        memberIdsSetByRoom.getOrPut(roomId) { linkedSetOf() }.add(memberId)
                         val readMs = parseMemberReadTimestampMillis(obj)
                         if (selfIds.contains(memberId.trim().lowercase())) {
                             if (readMs != null) {
@@ -1672,27 +1811,39 @@ object SupabaseChatService {
                     }
                 }
             }
-            // Fallback: if chat_members RLS omitted peer row, infer peer from non-self message senders in the room
+            // Fallback: if chat_members RLS omitted peer row, infer members from message senders in the room
             for (roomId in roomIds) {
+                val sendersInRoom = messagesByRoom[roomId]
+                    ?.map { it.senderId }
+                    ?.filter { it.isNotBlank() }
+                    .orEmpty()
+                sendersInRoom.forEach { senderId ->
+                    memberIdsSetByRoom.getOrPut(roomId) { linkedSetOf() }.add(senderId)
+                }
                 if (!peerIdByRoom.containsKey(roomId)) {
-                    val senderPeer = messagesByRoom[roomId]
-                        ?.firstOrNull { it.senderId.isNotBlank() && !selfIds.contains(it.senderId.trim().lowercase()) }
-                        ?.senderId
+                    val senderPeer = sendersInRoom.firstOrNull { !selfIds.contains(it.trim().lowercase()) }
                     if (!senderPeer.isNullOrBlank()) {
                         peerIdByRoom[roomId] = senderPeer
                     }
                 }
             }
-            val uniquePeerIds = peerIdByRoom.values.toSet()
-            if (uniquePeerIds.isEmpty()) {
+            val memberIdsByRoom = memberIdsSetByRoom.mapValues { (_, set) ->
+                set.distinctBy { it.lowercase() }
+            }
+            val uniqueNonSelfIds = (peerIdByRoom.values + memberIdsByRoom.values.flatten())
+                .filter { it.isNotBlank() && !selfIds.contains(it.trim().lowercase()) }
+                .distinctBy { it.lowercase() }
+                .toSet()
+            if (uniqueNonSelfIds.isEmpty()) {
                 return PeerRoomsMetadata(
                     profilesByRoom = emptyMap(),
                     lastReadAtByRoom = lastReadByRoom,
-                    selfLastReadAtByRoom = selfLastReadByRoom
+                    selfLastReadAtByRoom = selfLastReadByRoom,
+                    memberIdsByRoom = memberIdsByRoom
                 )
             }
 
-            val peerIn = uniquePeerIds.joinToString(",") { encodeQueryValue(it) }
+            val peerIn = uniqueNonSelfIds.joinToString(",") { encodeQueryValue(it) }
             var pCode = 0
             var pBody = ""
             for (col in profileIdColumnOrder()) {
@@ -1713,7 +1864,8 @@ object SupabaseChatService {
                         ChatProfileDto(id = uid, username = null, displayName = "Chat")
                     },
                     lastReadAtByRoom = lastReadByRoom,
-                    selfLastReadAtByRoom = selfLastReadByRoom
+                    selfLastReadAtByRoom = selfLastReadByRoom,
+                    memberIdsByRoom = memberIdsByRoom
                 )
             }
             val profilesArr = JSONArray(pBody.ifBlank { "[]" })
@@ -1739,7 +1891,9 @@ object SupabaseChatService {
                 lastReadAtByRoom = lastReadByRoom,
                 selfLastReadAtByRoom = selfLastReadByRoom,
                 loadedProfileIds = loadedIds,
-                profileQuerySucceeded = true
+                profileQuerySucceeded = true,
+                memberIdsByRoom = memberIdsByRoom,
+                profilesById = profileMap
             )
         } catch (_: Exception) {
             PeerRoomsMetadata(emptyMap(), emptyMap())

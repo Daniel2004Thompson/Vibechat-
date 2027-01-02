@@ -28,6 +28,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+data class CallParticipantSnapshot(
+    val identity: String,
+    val name: String,
+    val isLocal: Boolean,
+    val isMuted: Boolean,
+    val isCameraOff: Boolean,
+    val hasVideo: Boolean
+)
+
 /**
  * Voice & video call engine powered by the LiveKit Android SDK.
  * Connects using the URL and participant token issued by the "livekit-token" Edge Function.
@@ -67,8 +76,14 @@ class LiveKitCallManager(private val context: Context) {
     private val _isPeerCameraOff = MutableStateFlow(false)
     val isPeerCameraOff: StateFlow<Boolean> = _isPeerCameraOff.asStateFlow()
 
+    private val remoteVideoTracksByIdentity = mutableMapOf<String, VideoTrack>()
+    private val participantRenderersByIdentity = mutableMapOf<String, TextureViewRenderer>()
+
     private val _hasRemoteParticipant = MutableStateFlow(false)
     val hasRemoteParticipant: StateFlow<Boolean> = _hasRemoteParticipant.asStateFlow()
+
+    private val _participants = MutableStateFlow<List<CallParticipantSnapshot>>(emptyList())
+    val participants: StateFlow<List<CallParticipantSnapshot>> = _participants.asStateFlow()
 
     var onPeerJoined: (() -> Unit)? = null
     var onPeerLeft: (() -> Unit)? = null
@@ -132,6 +147,7 @@ class LiveKitCallManager(private val context: Context) {
                 _hasRemoteParticipant.value = true
                 stopRingtone()
                 remoteParticipants.forEach { participant ->
+                    val identityKey = participant.identity?.value.orEmpty()
                     participant.trackPublications.values.forEach { pub ->
                         val track = pub.track
                         if (pub.kind == Track.Kind.AUDIO) {
@@ -140,12 +156,16 @@ class LiveKitCallManager(private val context: Context) {
                             _isPeerCameraOff.value = pub.muted
                             if (track is VideoTrack) {
                                 attachRemoteVideoTrack(track)
+                                if (identityKey.isNotBlank()) {
+                                    registerParticipantVideoTrack(identityKey, track)
+                                }
                             }
                         }
                     }
                 }
                 onPeerJoined?.invoke()
             }
+            refreshParticipantsSnapshot()
 
             Result.success(Unit)
         } catch (e: Exception) {
@@ -159,14 +179,22 @@ class LiveKitCallManager(private val context: Context) {
             is RoomEvent.ParticipantConnected -> {
                 _hasRemoteParticipant.value = true
                 stopRingtone()
+                refreshParticipantsSnapshot()
                 onPeerJoined?.invoke()
             }
             is RoomEvent.ParticipantDisconnected -> {
                 val activeRoom = room
+                val leftId = event.participant.identity?.value.orEmpty()
+                if (leftId.isNotBlank()) {
+                    clearParticipantVideoTrack(leftId)
+                }
                 if (activeRoom == null || activeRoom.remoteParticipants.isEmpty()) {
                     _hasRemoteParticipant.value = false
                     clearRemoteVideoTrack()
+                    refreshParticipantsSnapshot()
                     onPeerLeft?.invoke()
+                } else {
+                    refreshParticipantsSnapshot()
                 }
             }
             is RoomEvent.TrackPublished -> {
@@ -176,20 +204,27 @@ class LiveKitCallManager(private val context: Context) {
                         attachLocalVideoTrack(track)
                     }
                 }
+                refreshParticipantsSnapshot()
             }
             is RoomEvent.TrackUnpublished -> {
                 if (event.participant == room?.localParticipant && event.publication.kind == Track.Kind.VIDEO) {
                     clearLocalVideoTrack()
                 }
+                refreshParticipantsSnapshot()
             }
             is RoomEvent.TrackSubscribed -> {
                 val track = event.track
+                val participantId = event.participant.identity?.value.orEmpty()
                 if (track is VideoTrack) {
                     _isPeerCameraOff.value = event.publication.muted
                     attachRemoteVideoTrack(track)
+                    if (participantId.isNotBlank()) {
+                        registerParticipantVideoTrack(participantId, track)
+                    }
                 } else if (event.publication.kind == Track.Kind.AUDIO) {
                     _isPeerMuted.value = event.publication.muted
                 }
+                refreshParticipantsSnapshot()
                 if (!_hasRemoteParticipant.value) {
                     _hasRemoteParticipant.value = true
                     stopRingtone()
@@ -198,8 +233,15 @@ class LiveKitCallManager(private val context: Context) {
             }
             is RoomEvent.TrackUnsubscribed -> {
                 if (event.track is VideoTrack) {
-                    clearRemoteVideoTrack()
+                    val participantId = event.participant.identity?.value.orEmpty()
+                    if (participantId.isNotBlank()) {
+                        clearParticipantVideoTrack(participantId)
+                    }
+                    if (remoteVideoTracksByIdentity.isEmpty()) {
+                        clearRemoteVideoTrack()
+                    }
                 }
+                refreshParticipantsSnapshot()
             }
             is RoomEvent.TrackMuted -> {
                 if (event.participant != room?.localParticipant) {
@@ -209,6 +251,7 @@ class LiveKitCallManager(private val context: Context) {
                         else -> Unit
                     }
                 }
+                refreshParticipantsSnapshot()
             }
             is RoomEvent.TrackUnmuted -> {
                 if (event.participant != room?.localParticipant) {
@@ -218,6 +261,7 @@ class LiveKitCallManager(private val context: Context) {
                         else -> Unit
                     }
                 }
+                refreshParticipantsSnapshot()
             }
             is RoomEvent.Disconnected -> {
                 val reason = event.error?.localizedMessage
@@ -312,9 +356,116 @@ class LiveKitCallManager(private val context: Context) {
         }
     }
 
+    private fun registerParticipantVideoTrack(identity: String, track: VideoTrack) {
+        val old = remoteVideoTracksByIdentity[identity]
+        val renderer = participantRenderersByIdentity[identity]
+        if (old != null && renderer != null && old !== track) {
+            runCatching { old.removeRenderer(renderer) }
+        }
+        remoteVideoTracksByIdentity[identity] = track
+        if (renderer != null) {
+            initRendererIfNeeded(renderer)
+            runCatching { track.addRenderer(renderer) }
+        }
+    }
+
+    private fun clearParticipantVideoTrack(identity: String) {
+        val old = remoteVideoTracksByIdentity.remove(identity)
+        val renderer = participantRenderersByIdentity[identity]
+        if (old != null && renderer != null) {
+            runCatching { old.removeRenderer(renderer) }
+        }
+    }
+
+    fun attachParticipantRenderer(identity: String, isLocal: Boolean, renderer: TextureViewRenderer?) {
+        if (isLocal) {
+            attachLocalRenderer(renderer)
+            return
+        }
+        val oldRenderer = participantRenderersByIdentity[identity]
+        val track = remoteVideoTracksByIdentity[identity]
+            ?: room?.remoteParticipants?.values
+                ?.firstOrNull { it.identity?.value == identity }
+                ?.trackPublications?.values
+                ?.firstOrNull { it.kind == Track.Kind.VIDEO && it.track is VideoTrack }
+                ?.track as? VideoTrack
+        if (oldRenderer != null && track != null && oldRenderer !== renderer) {
+            runCatching { track.removeRenderer(oldRenderer) }
+        }
+        if (renderer == null) {
+            participantRenderersByIdentity.remove(identity)
+            return
+        }
+        participantRenderersByIdentity[identity] = renderer
+        initRendererIfNeeded(renderer)
+        if (track != null) {
+            remoteVideoTracksByIdentity[identity] = track
+            runCatching { track.addRenderer(renderer) }
+        }
+    }
+
+    fun detachParticipantRenderer(identity: String, isLocal: Boolean, renderer: TextureViewRenderer) {
+        if (isLocal) {
+            detachLocalRenderer(renderer)
+            return
+        }
+        remoteVideoTracksByIdentity[identity]?.let { track ->
+            runCatching { track.removeRenderer(renderer) }
+        }
+        if (participantRenderersByIdentity[identity] === renderer) {
+            participantRenderersByIdentity.remove(identity)
+        }
+    }
+
+    private fun refreshParticipantsSnapshot() {
+        val activeRoom = room
+        if (activeRoom == null) {
+            _participants.value = emptyList()
+            return
+        }
+        val list = mutableListOf<CallParticipantSnapshot>()
+        val local = activeRoom.localParticipant
+        val localId = local.identity?.value?.takeIf { it.isNotBlank() } ?: "local"
+        val localAudioPub = local.getTrackPublication(Track.Source.MICROPHONE)
+        val localVideoPub = local.getTrackPublication(Track.Source.CAMERA)
+        val localHasVideo = (localVideoPub?.track is LocalVideoTrack || localVideoTrack != null) && localVideoPub?.muted != true
+        list.add(
+            CallParticipantSnapshot(
+                identity = localId,
+                name = local.name?.takeIf { it.isNotBlank() } ?: "You",
+                isLocal = true,
+                isMuted = localAudioPub == null || localAudioPub.muted,
+                isCameraOff = !localHasVideo,
+                hasVideo = localHasVideo
+            )
+        )
+        activeRoom.remoteParticipants.values.forEach { p ->
+            val pid = p.identity?.value?.takeIf { it.isNotBlank() } ?: return@forEach
+            val audioPub = p.trackPublications.values.firstOrNull { it.kind == Track.Kind.AUDIO }
+            val videoPub = p.trackPublications.values.firstOrNull { it.kind == Track.Kind.VIDEO }
+            val track = videoPub?.track as? VideoTrack
+            if (track != null && !remoteVideoTracksByIdentity.containsKey(pid)) {
+                remoteVideoTracksByIdentity[pid] = track
+            }
+            val hasVideo = track != null && videoPub.muted != true
+            list.add(
+                CallParticipantSnapshot(
+                    identity = pid,
+                    name = p.name?.takeIf { it.isNotBlank() } ?: pid.take(8),
+                    isLocal = false,
+                    isMuted = audioPub?.muted ?: true,
+                    isCameraOff = !hasVideo,
+                    hasVideo = hasVideo
+                )
+            )
+        }
+        _participants.value = list
+    }
+
     suspend fun setMicMuted(muted: Boolean): Result<Unit> = runCatching {
         val activeRoom = room ?: return@runCatching
         activeRoom.localParticipant.setMicrophoneEnabled(!muted)
+        refreshParticipantsSnapshot()
     }
 
     suspend fun setCameraOff(off: Boolean): Result<Unit> = runCatching {
@@ -325,6 +476,7 @@ class LiveKitCallManager(private val context: Context) {
         } else {
             refreshLocalVideoTrack(activeRoom)
         }
+        refreshParticipantsSnapshot()
     }
 
     fun switchCamera() {
@@ -440,6 +592,11 @@ class LiveKitCallManager(private val context: Context) {
 
         clearLocalVideoTrack()
         clearRemoteVideoTrack()
+        remoteVideoTracksByIdentity.forEach { (id, track) ->
+            participantRenderersByIdentity[id]?.let { r -> runCatching { track.removeRenderer(r) } }
+        }
+        remoteVideoTracksByIdentity.clear()
+        participantRenderersByIdentity.clear()
         localRenderer = null
         remoteRenderer = null
         initializedRenderers.clear()
@@ -454,6 +611,7 @@ class LiveKitCallManager(private val context: Context) {
 
         _hasRemoteVideo.value = false
         _hasRemoteParticipant.value = false
+        _participants.value = emptyList()
         _isPeerMuted.value = false
         _isPeerCameraOff.value = false
         _isFrontCamera.value = true

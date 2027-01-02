@@ -197,76 +197,21 @@ object SupabaseAuthRegistry {
         currentEmail: String,
         currentUserName: String
     ): List<ConversationEntity> {
-        val myCanonical = resolveCanonicalUserId(currentUserId, currentEmail)
-        val now = System.currentTimeMillis()
-        val convList = mutableListOf<ConversationEntity>()
-
-        // 1. Group Chat: "VibeChat Community"
-        val allRegistered = REGISTERED_AUTH_USERS.map { it.id }
-        val groupParticipantIds = (listOf(myCanonical, currentUserId) + allRegistered).distinct()
-        convList.add(
-            ConversationEntity(
-                id = "conv_group_community",
-                name = "VibeChat Community ✨",
-                isGroup = true,
-                description = "Official chat space for verified Supabase accounts 🚀",
-                avatarColor = "#10B981",
-                participantIdsCsv = groupParticipantIds.joinToString(","),
-                adminIdsCsv = myCanonical,
-                lastMessageText = "Welcome to VibeChat! Cloud sync and direct messaging are active 🚀",
-                lastMessageSenderName = "VibeChat Team",
-                lastMessageTimestamp = now - 60_000L,
-                lastMessageType = "TEXT",
-                unreadCount = 0,
-                isPinned = true
-            )
-        )
-
-        return convList
+        // Do not seed any local-only demo conversations (e.g. "VibeChat Community").
+        // Real rooms, groups, and communities are synced from Supabase.
+        return emptyList()
     }
 
     /**
      * Builds persistent message history for restored conversations.
-     * All messages maintain their authentic sender identity,
-     * so incoming vs outgoing bubbles render properly like WhatsApp for every account.
+     * Returns empty since real chat history is synced from Supabase.
      */
     fun buildRestoredMessages(
         currentUserId: String,
         currentEmail: String,
         currentUserName: String
     ): List<MessageEntity> {
-        val now = System.currentTimeMillis()
-        val messages = mutableListOf<MessageEntity>()
-
-        // Messages for the community group chat
-        messages.add(
-            MessageEntity(
-                id = "msg_grp_welcome_1",
-                conversationId = "conv_group_community",
-                senderId = "system_vibechat",
-                senderName = "VibeChat Team",
-                senderAvatarColor = "#10B981",
-                content = "Welcome all verified Supabase Authentication members to VibeChat! ✨",
-                messageType = "TEXT",
-                deliveryStatus = "READ",
-                createdAtMillis = now - 3600_000L
-            )
-        )
-        messages.add(
-            MessageEntity(
-                id = "msg_grp_welcome_2",
-                conversationId = "conv_group_community",
-                senderId = "system_vibechat",
-                senderName = "VibeChat Team",
-                senderAvatarColor = "#10B981",
-                content = "Welcome to VibeChat! Cloud sync and direct messaging are active 🚀",
-                messageType = "TEXT",
-                deliveryStatus = "READ",
-                createdAtMillis = now - 60_000L
-            )
-        )
-
-        return messages
+        return emptyList()
     }
 
     /**

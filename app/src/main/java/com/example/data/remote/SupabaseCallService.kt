@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 data class CallRowDto(
     val id: String,
     val callerId: String,
-    val receiverId: String,
+    val receiverId: String = "",
     val type: String, // "voice" or "video"
     val status: String, // e.g. "ringing", "accepted", "declined", "ended", "missed"
     val roomId: String? = null,
@@ -23,6 +23,9 @@ data class CallRowDto(
 ) {
     val isVideo: Boolean
         get() = type.equals("video", ignoreCase = true)
+
+    val isGroupCall: Boolean
+        get() = receiverId.isBlank() && !roomId.isNullOrBlank()
 }
 
 data class LiveKitCredentials(
@@ -101,10 +104,12 @@ object SupabaseCallService {
         val receiverId = obj.optString("receiver_id")
             .ifBlank { obj.optString("callee_id") }
             .takeIf { it.isNotBlank() && it != "null" }
-            ?: return null
+            .orEmpty()
+        val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" }
+        // A call must target either a direct receiver_id (1-to-1) or a group room_id.
+        if (receiverId.isBlank() && roomId.isNullOrBlank()) return null
         val type = obj.optString("type").ifBlank { "voice" }.lowercase()
         val status = obj.optString("status").ifBlank { "ringing" }.lowercase()
-        val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" }
         val createdAt = obj.optString("created_at").takeIf { it.isNotBlank() && it != "null" }
         return CallRowDto(
             id = id,
@@ -217,6 +222,53 @@ object SupabaseCallService {
             }
         } catch (e: Exception) {
             Result.failure(Exception(e.localizedMessage ?: "Failed to start call."))
+        }
+    }
+
+    /**
+     * Inserts a new group call row into public.calls with ONLY room_id and type ("voice" or "video"),
+     * intentionally omitting receiver_id.
+     */
+    suspend fun createGroupCall(
+        roomId: String,
+        isVideo: Boolean
+    ): Result<CallRowDto> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to start group calls."))
+        }
+        val cleanRoom = roomId.trim()
+        if (!SupabaseChatService.isUuid(cleanRoom)) {
+            return@withContext Result.failure(Exception("Cannot start group call: valid group room ID is unavailable."))
+        }
+        try {
+            val payload = JSONObject()
+                .put("room_id", cleanRoom)
+                .put("type", if (isVideo) "video" else "voice")
+                .toString()
+
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url("${projectBaseUrl()}/rest/v1/calls")
+                    .header("Content-Type", "application/json")
+                    .header("Prefer", "return=representation")
+                    .post(payload.toRequestBody(jsonMediaType))
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not start group call"))
+                    )
+                }
+                val row = parseCallRowResponse(body)
+                    ?: return@withContext Result.failure(
+                        Exception("Group call was created, but no call record was returned.")
+                    )
+                Result.success(row)
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to start group call."))
         }
     }
 
@@ -340,6 +392,80 @@ object SupabaseCallService {
             }
         } catch (e: Exception) {
             Result.failure(Exception(e.localizedMessage ?: "Failed to load call history."))
+        }
+    }
+
+    /**
+     * Fetches group call history rows for the specified room UUIDs.
+     */
+    suspend fun fetchCallsForRooms(
+        roomIds: Set<String>,
+        limit: Int = 200
+    ): Result<List<CallRowDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to load group call history."))
+        }
+        val cleanRooms = roomIds.map { it.trim() }.filter { SupabaseChatService.isUuid(it) }.distinctBy { it.lowercase() }
+        if (cleanRooms.isEmpty()) return@withContext Result.success(emptyList())
+        try {
+            val inList = cleanRooms.joinToString(",") { URLEncoder.encode(it, "UTF-8") }
+            val safeLimit = limit.coerceIn(1, 500)
+            val url = "${projectBaseUrl()}/rest/v1/calls?select=*&room_id=in.($inList)&receiver_id=is.null&order=created_at.desc&limit=$safeLimit"
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url(url)
+                    .get()
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not load group call history"))
+                    )
+                }
+                Result.success(parseCallListResponse(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to load group call history."))
+        }
+    }
+
+    /**
+     * Fetches group call history rows for a single group room UUID.
+     */
+    suspend fun fetchCallsForRoom(
+        roomId: String,
+        limit: Int = 100
+    ): Result<List<CallRowDto>> = withContext(Dispatchers.IO) {
+        if (SupabaseClientManager.currentAccessToken.isNullOrBlank()) {
+            return@withContext Result.failure(Exception("Please sign in to load group call history."))
+        }
+        val cleanRoom = roomId.trim()
+        if (!SupabaseChatService.isUuid(cleanRoom)) {
+            return@withContext Result.success(emptyList())
+        }
+        try {
+            val encodedRoom = URLEncoder.encode(cleanRoom, "UTF-8")
+            val safeLimit = limit.coerceIn(1, 500)
+            val url = "${projectBaseUrl()}/rest/v1/calls?select=*&room_id=eq.$encodedRoom&receiver_id=is.null&order=created_at.asc&limit=$safeLimit"
+            val request = attachAuthHeaders(
+                Request.Builder()
+                    .url(url)
+                    .get()
+            ).build()
+
+            httpClient.newCall(request).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.code !in 200..299) {
+                    return@withContext Result.failure(
+                        Exception(parseError(resp.code, body, "Could not load group call history"))
+                    )
+                }
+                Result.success(parseCallListResponse(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(e.localizedMessage ?: "Failed to load group call history."))
         }
     }
 

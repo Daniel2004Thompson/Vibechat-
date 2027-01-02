@@ -53,6 +53,11 @@ sealed interface RealtimeStatusReactionEvent {
     data class Delete(val statusId: String, val userId: String?) : RealtimeStatusReactionEvent
 }
 
+sealed interface RealtimeRoomEvent {
+    data class RoomChanged(val roomId: String?) : RealtimeRoomEvent
+    data class MemberChanged(val roomId: String?, val userId: String?) : RealtimeRoomEvent
+}
+
 data class ReadReceiptSignal(
     val roomId: String,
     val readerId: String,
@@ -92,6 +97,7 @@ class SupabaseRealtimeClient {
     private val topic = "realtime:public:chat_messages"
     private val callsTopic = "realtime:public:calls"
     private val statusesTopic = "realtime:public:statuses"
+    private val roomsTopic = "realtime:public:chat_rooms"
 
     private var webSocket: WebSocket? = null
     private var heartbeatJob: Job? = null
@@ -132,6 +138,9 @@ class SupabaseRealtimeClient {
 
     private val _incomingStatusReactionEvents = MutableSharedFlow<RealtimeStatusReactionEvent>(extraBufferCapacity = 64)
     val incomingStatusReactionEvents: SharedFlow<RealtimeStatusReactionEvent> = _incomingStatusReactionEvents.asSharedFlow()
+
+    private val _incomingRoomEvents = MutableSharedFlow<RealtimeRoomEvent>(extraBufferCapacity = 64)
+    val incomingRoomEvents: SharedFlow<RealtimeRoomEvent> = _incomingRoomEvents.asSharedFlow()
 
     private fun buildWebSocketUrl(): String {
         val projectUrl = SupabaseClientManager.getProjectBaseUrl()
@@ -293,6 +302,7 @@ class SupabaseRealtimeClient {
                 joinChatChannel(ws)
                 joinCallsChannel(ws)
                 joinStatusesChannel(ws)
+                joinRoomsChannel(ws)
                 startHeartbeat(ws)
             }
 
@@ -409,10 +419,44 @@ class SupabaseRealtimeClient {
         ws.send(joinFrame.toString())
     }
 
+    private fun joinRoomsChannel(ws: WebSocket) {
+        val postgresChanges = JSONArray()
+            .put(JSONObject().apply {
+                put("event", "*")
+                put("schema", "public")
+                put("table", "chat_rooms")
+            })
+            .put(JSONObject().apply {
+                put("event", "*")
+                put("schema", "public")
+                put("table", "chat_members")
+            })
+
+        val config = JSONObject().apply {
+            put("postgres_changes", postgresChanges)
+        }
+
+        val payload = JSONObject().apply {
+            put("config", config)
+            val jwt = SupabaseClientManager.currentAccessToken
+            if (!jwt.isNullOrBlank()) {
+                put("access_token", jwt)
+            }
+        }
+
+        val joinFrame = JSONObject().apply {
+            put("topic", roomsTopic)
+            put("event", "phx_join")
+            put("payload", payload)
+            put("ref", nextRef())
+        }
+        ws.send(joinFrame.toString())
+    }
+
     private fun sendAccessTokenUpdate(tokenOverride: String? = null) {
         val ws = webSocket ?: return
         val jwt = tokenOverride ?: SupabaseClientManager.currentAccessToken ?: return
-        listOf(topic, callsTopic, statusesTopic).forEach { targetTopic ->
+        listOf(topic, callsTopic, statusesTopic, roomsTopic).forEach { targetTopic ->
             val frame = JSONObject().apply {
                 put("topic", targetTopic)
                 put("event", "access_token")
@@ -502,6 +546,21 @@ class SupabaseRealtimeClient {
         val data = payload.optJSONObject("data") ?: return
         val table = data.optString("table").lowercase()
         val changeType = data.optString("type").uppercase()
+        if (table == "chat_rooms") {
+            val record = data.optJSONObject("record") ?: data.optJSONObject("old_record")
+            val roomId = record?.optString("id")?.takeIf { it.isNotBlank() && it != "null" }
+            _incomingRoomEvents.tryEmit(RealtimeRoomEvent.RoomChanged(roomId))
+            return
+        }
+        if (table == "chat_members") {
+            val record = data.optJSONObject("record") ?: data.optJSONObject("old_record")
+            val roomId = record?.optString("room_id")?.takeIf { it.isNotBlank() && it != "null" }
+            val userId = record?.optString("user_id")
+                ?.ifBlank { record.optString("member_id") }
+                ?.takeIf { it.isNotBlank() && it != "null" }
+            _incomingRoomEvents.tryEmit(RealtimeRoomEvent.MemberChanged(roomId = roomId, userId = userId))
+            return
+        }
         if (table == "calls") {
             when (changeType) {
                 "INSERT" -> {

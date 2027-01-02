@@ -29,6 +29,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -74,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.ui.components.VibeAvatar
 import com.example.ui.theme.VibeBlue
+import com.example.util.CallParticipantSnapshot
 import com.example.util.DateUtils
 import com.example.util.LiveKitCallManager
 import io.livekit.android.renderer.TextureViewRenderer
@@ -103,7 +107,11 @@ data class ActiveCallUiState(
     val isPeerMuted: Boolean = false,
     val isPeerCameraOff: Boolean = false,
     val durationSec: Int = 0,
-    val statusNote: String? = null
+    val statusNote: String? = null,
+    val isGroupCall: Boolean = false,
+    val isStarter: Boolean = false,
+    val groupName: String = "",
+    val participantNames: Map<String, String> = emptyMap()
 )
 
 /**
@@ -132,7 +140,26 @@ fun CallScreen(
 
     val hasRemoteVideo by liveKitCallManager.hasRemoteVideo.collectAsState()
     val isFrontCamera by liveKitCallManager.isFrontCamera.collectAsState()
+    val participants by liveKitCallManager.participants.collectAsState()
     val isInspection = LocalInspectionMode.current
+
+    if (state.isGroupCall) {
+        GroupCallScreenContent(
+            state = state,
+            participants = participants,
+            isFrontCamera = isFrontCamera,
+            isInspection = isInspection,
+            liveKitCallManager = liveKitCallManager,
+            onAcceptCall = onAcceptCall,
+            onDeclineCall = onDeclineCall,
+            onEndCall = onEndCall,
+            onToggleMute = onToggleMute,
+            onToggleSpeaker = onToggleSpeaker,
+            onToggleCamera = onToggleCamera,
+            onSwitchCamera = onSwitchCamera
+        )
+        return
+    }
 
     val showRemoteVideo = state.isVideo && state.phase == CallPhase.CONNECTED && hasRemoteVideo && !state.isPeerCameraOff
     val showLocalVideo = state.isVideo &&
@@ -661,5 +688,409 @@ private fun CallControlCircle(
             tint = if (active) Color(0xFF0B1F44) else Color.White,
             modifier = Modifier.size(if (buttonSize < 52.dp) 22.dp else 24.dp)
         )
+    }
+}
+
+@Composable
+private fun GroupCallScreenContent(
+    state: ActiveCallUiState,
+    participants: List<CallParticipantSnapshot>,
+    isFrontCamera: Boolean,
+    isInspection: Boolean,
+    liveKitCallManager: LiveKitCallManager,
+    onAcceptCall: () -> Unit,
+    onDeclineCall: () -> Unit,
+    onEndCall: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onToggleCamera: () -> Unit,
+    onSwitchCamera: () -> Unit
+) {
+    val displayTitle = state.groupName.ifBlank { state.peerName.ifBlank { "Group Call" } }
+    val statusText = when (state.phase) {
+        CallPhase.OUTGOING_RINGING -> if (state.isVideo) "Starting group video call…" else "Starting group voice call…"
+        CallPhase.INCOMING_RINGING -> {
+            val starter = state.peerName.takeIf { it.isNotBlank() }
+            if (starter != null) "$starter started a ${if (state.isVideo) "video" else "voice"} call"
+            else "Incoming group ${if (state.isVideo) "video" else "voice"} call"
+        }
+        CallPhase.CONNECTING -> "Joining call…"
+        CallPhase.CONNECTED -> {
+            val count = participants.size.coerceAtLeast(1)
+            "$count in call · ${DateUtils.formatDurationSeconds(state.durationSec)}"
+        }
+        CallPhase.ENDED -> state.statusNote ?: "Call ended"
+        CallPhase.IDLE -> ""
+    }
+
+    val displayedParticipants = if (participants.isNotEmpty()) {
+        participants
+    } else if (state.phase == CallPhase.OUTGOING_RINGING || state.phase == CallPhase.CONNECTING || state.phase == CallPhase.CONNECTED) {
+        listOf(
+            CallParticipantSnapshot(
+                identity = "local_pending",
+                name = "You",
+                isLocal = true,
+                isMuted = state.isMicMuted,
+                isCameraOff = !state.isVideo || state.isCameraOff,
+                hasVideo = state.isVideo && !state.isCameraOff
+            )
+        )
+    } else {
+        emptyList()
+    }
+
+    val columns = if (displayedParticipants.size <= 1) 1 else 2
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFF071A38), Color(0xFF0A2A66), Color(0xFF0052CC))
+                )
+            )
+            .testTag("active_group_call_screen")
+    ) {
+        val screenW = maxWidth
+        val isCompactWidth = screenW < 360.dp
+        val controlCircleSize = if (isCompactWidth) 48.dp else 54.dp
+        val endCircleSize = if (isCompactWidth) 50.dp else 56.dp
+        val incomingCircleSize = if (isCompactWidth) 58.dp else 68.dp
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                .padding(horizontal = if (isCompactWidth) 12.dp else 18.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Header
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.White.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = Color(0xFF93C5FD),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (state.isVideo) "Group Video Call" else "Group Voice Call",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = displayTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color(0xFFBFDBFE),
+                    modifier = Modifier.testTag("call_status_text")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Main area: Incoming avatar or participant video/avatar grid
+            if (state.phase == CallPhase.INCOMING_RINGING) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    VibeAvatar(
+                        name = displayTitle,
+                        avatarColorHex = state.peerAvatarColor,
+                        avatarUri = state.peerAvatarUri,
+                        size = 116.dp,
+                        isGroup = true
+                    )
+                    if (!state.statusNote.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = state.statusNote,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.8f)
+                        )
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .testTag("group_call_participant_grid"),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(displayedParticipants, key = { "${it.isLocal}_${it.identity}" }) { participant ->
+                        val resolvedName = if (participant.isLocal) {
+                            "You"
+                        } else {
+                            state.participantNames[participant.identity]
+                                ?: state.participantNames[participant.identity.lowercase()]
+                                ?: participant.name.ifBlank { "Member" }
+                        }
+                        val effectiveMuted = if (participant.isLocal) state.isMicMuted else participant.isMuted
+                        val effectiveShowVideo = state.isVideo && !isInspection &&
+                            if (participant.isLocal) !state.isCameraOff && participant.identity != "local_pending"
+                            else participant.hasVideo && !participant.isCameraOff
+
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color(0xFF0F2957),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(if (displayedParticipants.size <= 2) 240.dp else 180.dp)
+                                .testTag("group_call_tile_${participant.identity}")
+                        ) {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                if (effectiveShowVideo) {
+                                    key("${participant.isLocal}_${participant.identity}") {
+                                        AndroidView(
+                                            factory = { ctx ->
+                                                TextureViewRenderer(ctx).apply {
+                                                    runCatching {
+                                                        setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                                        setEnableHardwareScaler(true)
+                                                        if (participant.isLocal) {
+                                                            setMirror(isFrontCamera)
+                                                        }
+                                                        liveKitCallManager.attachParticipantRenderer(
+                                                            identity = participant.identity,
+                                                            isLocal = participant.isLocal,
+                                                            renderer = this
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            update = { view ->
+                                                if (participant.isLocal) {
+                                                    runCatching { view.setMirror(isFrontCamera) }
+                                                }
+                                            },
+                                            onRelease = { view ->
+                                                runCatching {
+                                                    liveKitCallManager.detachParticipantRenderer(
+                                                        identity = participant.identity,
+                                                        isLocal = participant.isLocal,
+                                                        renderer = view
+                                                    )
+                                                    view.release()
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        VibeAvatar(
+                                            name = resolvedName,
+                                            avatarColorHex = if (participant.isLocal) "#0066E6" else state.peerAvatarColor,
+                                            size = 64.dp
+                                        )
+                                    }
+                                }
+
+                                // Name & mute badge
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.Black.copy(alpha = 0.56f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (effectiveMuted) {
+                                            Icon(
+                                                imageVector = Icons.Default.MicOff,
+                                                contentDescription = "Muted",
+                                                tint = Color(0xFFFCA5A5),
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = resolvedName,
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Controls
+            if (state.phase == CallPhase.INCOMING_RINGING) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(
+                            onClick = onDeclineCall,
+                            modifier = Modifier
+                                .size(incomingCircleSize)
+                                .clip(CircleShape)
+                                .background(Color(0xFFEF4444))
+                                .testTag("call_decline_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CallEnd,
+                                contentDescription = "Decline group call",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Decline", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(
+                            onClick = onAcceptCall,
+                            modifier = Modifier
+                                .size(incomingCircleSize)
+                                .clip(CircleShape)
+                                .background(Color(0xFF22C55E))
+                                .testTag("call_accept_button")
+                        ) {
+                            Icon(
+                                imageVector = if (state.isVideo) Icons.Default.Videocam else Icons.Default.Call,
+                                contentDescription = "Join group call",
+                                tint = Color.White,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Join", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(36.dp),
+                    color = Color.Black.copy(alpha = 0.36f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = if (isCompactWidth) 6.dp else 12.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CallControlCircle(
+                            icon = if (state.isSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                            contentDescription = if (state.isSpeakerOn) "Turn speaker off" else "Turn speaker on",
+                            active = state.isSpeakerOn,
+                            onClick = onToggleSpeaker,
+                            buttonSize = controlCircleSize,
+                            testTag = "call_speaker_button"
+                        )
+
+                        if (state.isVideo) {
+                            CallControlCircle(
+                                icon = if (state.isCameraOff) Icons.Default.VideocamOff else Icons.Default.Videocam,
+                                contentDescription = if (state.isCameraOff) "Turn camera on" else "Turn camera off",
+                                active = state.isCameraOff,
+                                onClick = onToggleCamera,
+                                buttonSize = controlCircleSize,
+                                testTag = "call_camera_toggle_button"
+                            )
+
+                            CallControlCircle(
+                                icon = Icons.Default.Cameraswitch,
+                                contentDescription = "Switch camera",
+                                active = false,
+                                onClick = onSwitchCamera,
+                                buttonSize = controlCircleSize,
+                                testTag = "call_switch_camera_button"
+                            )
+                        }
+
+                        CallControlCircle(
+                            icon = if (state.isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = if (state.isMicMuted) "Unmute microphone" else "Mute microphone",
+                            active = state.isMicMuted,
+                            onClick = onToggleMute,
+                            buttonSize = controlCircleSize,
+                            testTag = "call_mute_button"
+                        )
+
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            IconButton(
+                                onClick = onEndCall,
+                                modifier = Modifier
+                                    .size(endCircleSize)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFEF4444))
+                                    .testTag("call_end_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CallEnd,
+                                    contentDescription = if (state.isStarter) "End call for everyone" else "Leave call",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(if (isCompactWidth) 24.dp else 28.dp)
+                                )
+                            }
+                            Text(
+                                text = if (state.isStarter) "End" else "Leave",
+                                color = Color.White.copy(alpha = 0.9f),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

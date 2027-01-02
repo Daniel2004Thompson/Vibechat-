@@ -90,9 +90,14 @@ import com.example.ui.screens.ChangeEmailScreen
 import com.example.ui.screens.ChangePasswordScreen
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsTabScreen
+import com.example.ui.screens.CommunityDetailScreen
 import com.example.ui.screens.ContactsTabScreen
 import com.example.ui.screens.ConversationInfoScreen
 import com.example.ui.screens.CreateGroupScreen
+import com.example.ui.screens.FindChannelsScreen
+import com.example.ui.screens.JoinCommunityByCodeDialog
+import com.example.ui.screens.NewChannelDialog
+import com.example.ui.screens.NewCommunityDialog
 import com.example.ui.screens.CreateStatusScreen
 import com.example.ui.screens.SettingsTabScreen
 import com.example.ui.screens.SetUsernameRequiredDialog
@@ -123,6 +128,8 @@ private enum class OverlayRoute {
     CHAT_DETAIL,
     CONVERSATION_INFO,
     CREATE_GROUP,
+    COMMUNITY_DETAIL,
+    FIND_CHANNELS,
     CREATE_STATUS,
     VIEW_STATUS,
     CHANGE_EMAIL,
@@ -187,6 +194,7 @@ private fun VibeChatMainContent() {
     val session by viewModel.sessionState.collectAsStateWithLifecycle()
     val vaultConfig by viewModel.vaultConfig.collectAsStateWithLifecycle()
     val conversations by viewModel.filteredConversations.collectAsStateWithLifecycle()
+    val allVisibleConversations by viewModel.allVisibleConversations.collectAsStateWithLifecycle()
     val totalUnreadChats by viewModel.totalUnreadCount.collectAsStateWithLifecycle()
     val allContacts by viewModel.allContacts.collectAsStateWithLifecycle()
     val filteredContacts by viewModel.filteredContacts.collectAsStateWithLifecycle()
@@ -236,6 +244,24 @@ private fun VibeChatMainContent() {
     val translateState by viewModel.translateState.collectAsStateWithLifecycle()
     val addWordState by viewModel.addWordState.collectAsStateWithLifecycle()
     val callState by viewModel.callState.collectAsStateWithLifecycle()
+    val directoryProfiles by viewModel.directoryProfiles.collectAsStateWithLifecycle()
+    val isLoadingDirectoryProfiles by viewModel.isLoadingDirectoryProfiles.collectAsStateWithLifecycle()
+    val isCreatingGroup by viewModel.isCreatingGroup.collectAsStateWithLifecycle()
+    val communities by viewModel.communities.collectAsStateWithLifecycle()
+    val isLoadingCommunities by viewModel.isLoadingCommunities.collectAsStateWithLifecycle()
+    val activeCommunityDetail by viewModel.activeCommunityDetail.collectAsStateWithLifecycle()
+    val isLoadingCommunityDetail by viewModel.isLoadingCommunityDetail.collectAsStateWithLifecycle()
+    val isSubmittingCommunityAction by viewModel.isSubmittingCommunityAction.collectAsStateWithLifecycle()
+    val announcementRoomIds by viewModel.announcementRoomIds.collectAsStateWithLifecycle()
+    val adminAnnouncementRoomIds by viewModel.adminAnnouncementRoomIds.collectAsStateWithLifecycle()
+    val channels by viewModel.channels.collectAsStateWithLifecycle()
+    val channelRoomIds by viewModel.channelRoomIds.collectAsStateWithLifecycle()
+    val adminChannelRoomIds by viewModel.adminChannelRoomIds.collectAsStateWithLifecycle()
+    val isLoadingChannels by viewModel.isLoadingChannels.collectAsStateWithLifecycle()
+    val channelSearchQuery by viewModel.channelSearchQuery.collectAsStateWithLifecycle()
+    val channelSearchResults by viewModel.channelSearchResults.collectAsStateWithLifecycle()
+    val isSearchingChannels by viewModel.isSearchingChannels.collectAsStateWithLifecycle()
+    val isSubmittingChannelAction by viewModel.isSubmittingChannelAction.collectAsStateWithLifecycle()
 
     val isSystemDark = isSystemInDarkTheme()
     val useDarkTheme = when (session.darkMode) {
@@ -248,6 +274,9 @@ private fun VibeChatMainContent() {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.CHATS) }
     var overlayRoute by rememberSaveable { mutableStateOf(OverlayRoute.NONE) }
     var activeStatusGroup by remember { mutableStateOf<GroupedStatusUser?>(null) }
+    var showNewCommunityDialog by remember { mutableStateOf(false) }
+    var showJoinCommunityDialog by remember { mutableStateOf(false) }
+    var showNewChannelDialog by remember { mutableStateOf(false) }
 
     val unviewedStatusCount = groupedStatuses.count { it.hasUnviewed }
 
@@ -311,10 +340,8 @@ private fun VibeChatMainContent() {
                     isLoading = isAuthLoading,
                     rememberedLogin = session.rememberedLogin,
                     onSaveRememberedLogin = viewModel::setRememberedLogin,
-                    onSignInPassword = { email, password ->
-                        viewModel.signInWithPassword(email, password) {
-                            overlayRoute = OverlayRoute.NONE
-                        }
+                    onSignInPassword = { email, password, onCodeSent ->
+                        viewModel.verifySignInAndRequestOtp(email, password, onCodeSent)
                     },
                     onSignUpEmail = { email, password, name, username, bio, color, onCodeSent ->
                         viewModel.signUpAndRequestVerification(email, password, name, username, bio, color) {
@@ -418,6 +445,39 @@ private fun VibeChatMainContent() {
                             failedMediaSends = failedMediaSends.filter { it.roomId == roomId },
                             calls = callHistory,
                             resolvedPeerId = resolvedPeerId,
+                            activeGroupCall = if (activeConversation?.isGroup == true && !roomId.isNullOrBlank()) {
+                                com.example.util.CallHistoryHelper.activeGroupCallForRoom(callHistory, roomId)
+                            } else null,
+                            isAnnouncementRoom = roomId != null && announcementRoomIds.contains(roomId),
+                            canPostInRoom = when {
+                                roomId == null -> true
+                                channelRoomIds.contains(roomId) -> adminChannelRoomIds.contains(roomId)
+                                announcementRoomIds.contains(roomId) -> adminAnnouncementRoomIds.contains(roomId)
+                                else -> true
+                            },
+                            isChannelRoom = roomId != null && channelRoomIds.contains(roomId),
+                            isChannelAdmin = roomId != null && adminChannelRoomIds.contains(roomId),
+                            canCallInRoom = when {
+                                roomId == null -> true
+                                channelRoomIds.contains(roomId) -> false
+                                announcementRoomIds.contains(roomId) -> adminAnnouncementRoomIds.contains(roomId)
+                                else -> true
+                            },
+                            onUnfollowChannel = if (roomId != null && channelRoomIds.contains(roomId) && !adminChannelRoomIds.contains(roomId)) {
+                                {
+                                    viewModel.unfollowChannel(roomId) {
+                                        overlayRoute = OverlayRoute.NONE
+                                    }
+                                }
+                            } else null,
+                            onJoinGroupCall = { groupCall ->
+                                val groupName = activeConversation?.name.orEmpty().ifBlank { "Group Call" }
+                                val groupColor = activeConversation?.avatarColor ?: "#0066E6"
+                                val groupAvatar = activeConversation?.avatarUri
+                                runWithCallPermissions(needsCamera = groupCall.isVideo) {
+                                    viewModel.joinGroupCall(groupCall, groupName, groupColor, groupAvatar)
+                                }
+                            },
                             hasMoreOlder = roomId != null && hasMoreOlderByRoom[roomId] == true,
                             isLoadingOlder = roomId != null && loadingOlderRoomIds.contains(roomId),
                             onLoadOlderMessages = {
@@ -481,35 +541,65 @@ private fun VibeChatMainContent() {
                             onDismissSmartReplies = viewModel::dismissSmartReplies,
                             onDismissSpellCheck = viewModel::clearSpellCheck,
                             onStartVoiceCall = {
-                                val targetId = resolvedPeerId.orEmpty()
-                                val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
-                                val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
-                                val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
-                                runWithCallPermissions(needsCamera = false) {
-                                    viewModel.startOutgoingCall(
-                                        roomId = roomId.orEmpty(),
-                                        peerUserId = targetId,
-                                        peerName = peerName,
-                                        peerAvatarColor = peerColor,
-                                        peerAvatarUri = peerAvatar,
-                                        isVideo = false
-                                    )
+                                if (activeConversation?.isGroup == true && !roomId.isNullOrBlank()) {
+                                    val groupName = activeConversation?.name.orEmpty().ifBlank { "Group Call" }
+                                    val groupColor = activeConversation?.avatarColor ?: "#0066E6"
+                                    val groupAvatar = activeConversation?.avatarUri
+                                    runWithCallPermissions(needsCamera = false) {
+                                        viewModel.startGroupCall(
+                                            roomId = roomId,
+                                            groupName = groupName,
+                                            avatarColor = groupColor,
+                                            avatarUri = groupAvatar,
+                                            isVideo = false
+                                        )
+                                    }
+                                } else {
+                                    val targetId = resolvedPeerId.orEmpty()
+                                    val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
+                                    val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
+                                    val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
+                                    runWithCallPermissions(needsCamera = false) {
+                                        viewModel.startOutgoingCall(
+                                            roomId = roomId.orEmpty(),
+                                            peerUserId = targetId,
+                                            peerName = peerName,
+                                            peerAvatarColor = peerColor,
+                                            peerAvatarUri = peerAvatar,
+                                            isVideo = false
+                                        )
+                                    }
                                 }
                             },
                             onStartVideoCall = {
-                                val targetId = resolvedPeerId.orEmpty()
-                                val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
-                                val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
-                                val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
-                                runWithCallPermissions(needsCamera = true) {
-                                    viewModel.startOutgoingCall(
-                                        roomId = roomId.orEmpty(),
-                                        peerUserId = targetId,
-                                        peerName = peerName,
-                                        peerAvatarColor = peerColor,
-                                        peerAvatarUri = peerAvatar,
-                                        isVideo = true
-                                    )
+                                if (activeConversation?.isGroup == true && !roomId.isNullOrBlank()) {
+                                    val groupName = activeConversation?.name.orEmpty().ifBlank { "Group Call" }
+                                    val groupColor = activeConversation?.avatarColor ?: "#0066E6"
+                                    val groupAvatar = activeConversation?.avatarUri
+                                    runWithCallPermissions(needsCamera = true) {
+                                        viewModel.startGroupCall(
+                                            roomId = roomId,
+                                            groupName = groupName,
+                                            avatarColor = groupColor,
+                                            avatarUri = groupAvatar,
+                                            isVideo = true
+                                        )
+                                    }
+                                } else {
+                                    val targetId = resolvedPeerId.orEmpty()
+                                    val peerName = otherContact?.displayName ?: activeConversation?.name.orEmpty()
+                                    val peerColor = otherContact?.avatarColor ?: activeConversation?.avatarColor ?: "#0066E6"
+                                    val peerAvatar = otherContact?.avatarUri ?: activeConversation?.avatarUri
+                                    runWithCallPermissions(needsCamera = true) {
+                                        viewModel.startOutgoingCall(
+                                            roomId = roomId.orEmpty(),
+                                            peerUserId = targetId,
+                                            peerName = peerName,
+                                            peerAvatarColor = peerColor,
+                                            peerAvatarUri = peerAvatar,
+                                            isVideo = true
+                                        )
+                                    }
                                 }
                             }
                         )
@@ -557,14 +647,85 @@ private fun VibeChatMainContent() {
                     }
 
                     OverlayRoute.CREATE_GROUP -> {
+                        LaunchedEffect(Unit) {
+                            viewModel.loadGroupCandidateProfiles()
+                        }
                         CreateGroupScreen(
                             contacts = allContacts.filter { it.id != session.userId },
+                            directoryProfiles = directoryProfiles,
+                            isLoadingProfiles = isLoadingDirectoryProfiles,
+                            isCreating = isCreatingGroup,
                             onBack = { overlayRoute = OverlayRoute.NONE },
                             onCreateGroup = { name, desc, color, members ->
                                 viewModel.createNewGroup(name, desc, color, members) {
                                     overlayRoute = OverlayRoute.CHAT_DETAIL
                                 }
                             }
+                        )
+                    }
+
+                    OverlayRoute.COMMUNITY_DETAIL -> {
+                        CommunityDetailScreen(
+                            detail = activeCommunityDetail,
+                            isLoading = isLoadingCommunityDetail,
+                            isSubmittingAction = isSubmittingCommunityAction,
+                            onBack = {
+                                viewModel.closeCommunity()
+                                overlayRoute = OverlayRoute.NONE
+                            },
+                            onRefresh = {
+                                activeCommunityDetail?.community?.id?.let { cid ->
+                                    viewModel.refreshCommunityDetail(cid)
+                                }
+                            },
+                            onCopyInviteCode = {
+                                viewModel.showBanner("Invite code copied!")
+                            },
+                            onOpenRoom = { room ->
+                                viewModel.openCommunityRoom(room) {
+                                    overlayRoute = OverlayRoute.CHAT_DETAIL
+                                }
+                            },
+                            onJoinGroup = { room ->
+                                viewModel.joinCommunityGroup(room) {
+                                    overlayRoute = OverlayRoute.CHAT_DETAIL
+                                }
+                            },
+                            onAddGroup = { groupName ->
+                                activeCommunityDetail?.community?.id?.let { cid ->
+                                    viewModel.createCommunityGroup(cid, groupName)
+                                }
+                            },
+                            onLeaveCommunity = {
+                                activeCommunityDetail?.community?.id?.let { cid ->
+                                    viewModel.leaveCommunity(cid) {
+                                        overlayRoute = OverlayRoute.NONE
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    OverlayRoute.FIND_CHANNELS -> {
+                        FindChannelsScreen(
+                            query = channelSearchQuery,
+                            results = channelSearchResults,
+                            isSearching = isSearchingChannels,
+                            isSubmittingAction = isSubmittingChannelAction,
+                            onQueryChange = viewModel::setChannelSearchQuery,
+                            onSearch = viewModel::searchChannels,
+                            onFollow = { channel ->
+                                viewModel.followChannel(channel)
+                            },
+                            onUnfollow = { channel ->
+                                viewModel.unfollowChannel(channel.roomId)
+                            },
+                            onOpenChannel = { channel ->
+                                viewModel.openChannel(channel) {
+                                    overlayRoute = OverlayRoute.CHAT_DETAIL
+                                }
+                            },
+                            onBack = { overlayRoute = OverlayRoute.NONE }
                         )
                     }
 
@@ -829,7 +990,44 @@ private fun VibeChatMainContent() {
                                                     onSupabaseBadgeClick = {
                                                         selectedTab = MainTab.SETTINGS
                                                     },
-                                                    totalUnreadCount = totalUnreadChats
+                                                    totalUnreadCount = totalUnreadChats,
+                                                    communities = communities,
+                                                    isLoadingCommunities = isLoadingCommunities,
+                                                    onNewCommunityClick = {
+                                                        showNewCommunityDialog = true
+                                                    },
+                                                    onJoinCommunityWithCodeClick = {
+                                                        showJoinCommunityDialog = true
+                                                    },
+                                                    onRefreshCommunities = {
+                                                        viewModel.loadCommunities()
+                                                    },
+                                                    onOpenCommunity = { community ->
+                                                        viewModel.openCommunity(community.id)
+                                                        overlayRoute = OverlayRoute.COMMUNITY_DETAIL
+                                                    },
+                                                    channels = channels,
+                                                    channelRoomIds = channelRoomIds,
+                                                    channelConversationsByRoomId = remember(allVisibleConversations, channelRoomIds) {
+                                                        allVisibleConversations
+                                                            .filter { channelRoomIds.contains(it.id) }
+                                                            .associateBy { it.id }
+                                                    },
+                                                    isLoadingChannels = isLoadingChannels,
+                                                    onNewChannelClick = {
+                                                        showNewChannelDialog = true
+                                                    },
+                                                    onFindChannelsClick = {
+                                                        overlayRoute = OverlayRoute.FIND_CHANNELS
+                                                    },
+                                                    onRefreshChannels = {
+                                                        viewModel.loadChannels()
+                                                    },
+                                                    onOpenChannel = { channel ->
+                                                        viewModel.openChannel(channel) {
+                                                            overlayRoute = OverlayRoute.CHAT_DETAIL
+                                                        }
+                                                    }
                                                 )
                                             }
 
@@ -938,6 +1136,44 @@ private fun VibeChatMainContent() {
                         isLoading = isAuthLoading,
                         errorMessage = usernameSetupError,
                         onSubmitUsername = viewModel::submitRequiredUsername
+                    )
+                }
+                if (showNewCommunityDialog) {
+                    NewCommunityDialog(
+                        isSubmitting = isSubmittingCommunityAction,
+                        onDismiss = { showNewCommunityDialog = false },
+                        onCreate = { name, description ->
+                            viewModel.createCommunity(name, description) {
+                                showNewCommunityDialog = false
+                                overlayRoute = OverlayRoute.COMMUNITY_DETAIL
+                            }
+                        }
+                    )
+                }
+                if (showJoinCommunityDialog) {
+                    JoinCommunityByCodeDialog(
+                        isSubmitting = isSubmittingCommunityAction,
+                        onDismiss = { showJoinCommunityDialog = false },
+                        onJoin = { code ->
+                            viewModel.joinCommunityByCode(code) { communityId ->
+                                showJoinCommunityDialog = false
+                                if (!communityId.isNullOrBlank()) {
+                                    overlayRoute = OverlayRoute.COMMUNITY_DETAIL
+                                }
+                            }
+                        }
+                    )
+                }
+                if (showNewChannelDialog) {
+                    NewChannelDialog(
+                        isSubmitting = isSubmittingChannelAction,
+                        onDismiss = { showNewChannelDialog = false },
+                        onCreate = { name, description ->
+                            viewModel.createChannel(name, description) {
+                                showNewChannelDialog = false
+                                overlayRoute = OverlayRoute.CHAT_DETAIL
+                            }
+                        }
                     )
                 }
             }

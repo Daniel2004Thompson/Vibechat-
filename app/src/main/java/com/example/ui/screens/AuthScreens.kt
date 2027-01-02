@@ -113,7 +113,7 @@ fun AuthFlowScreen(
     isLoading: Boolean,
     rememberedLogin: String = "",
     onSaveRememberedLogin: (String) -> Unit = {},
-    onSignInPassword: (String, String) -> Unit,
+    onSignInPassword: (String, String, (String) -> Unit) -> Unit,
     onSignUpEmail: (String, String, String, String, String, String, () -> Unit) -> Unit,
     onRequestOtp: (String, String, String, () -> Unit) -> Unit,
     onVerifyOtp: (String, String, String, String, String) -> Unit,
@@ -175,6 +175,7 @@ fun AuthFlowScreen(
     var fullName by rememberSaveable { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
     var loginIdentifier by rememberSaveable { mutableStateOf(rememberedLogin) }
+    var pendingSignInEmail by rememberSaveable { mutableStateOf("") }
     var signUpEmail by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var confirmPassword by rememberSaveable { mutableStateOf("") }
@@ -227,7 +228,13 @@ fun AuthFlowScreen(
                                 return@SignInWelcomeBackView
                             }
                             if (rememberMe) onSaveRememberedLogin(cleanId) else onSaveRememberedLogin("")
-                            onSignInPassword(cleanId, password)
+                            onSignInPassword(cleanId, password) { verifiedEmail ->
+                                pendingOrigin = AuthStep.SIGN_IN
+                                pendingSignInEmail = verifiedEmail.ifBlank { cleanId }
+                                otpCode = ""
+                                resendSeconds = 45
+                                step = AuthStep.OTP_VERIFY
+                            }
                         },
                         onForgotPassword = {
                             resetEmail = if (loginIdentifier.contains("@")) loginIdentifier.trim() else ""
@@ -317,7 +324,7 @@ fun AuthFlowScreen(
                     val targetIdentifier = if (pendingOrigin == AuthStep.CREATE_ACCOUNT) {
                         signUpEmail.trim()
                     } else {
-                        loginIdentifier.trim()
+                        pendingSignInEmail.ifBlank { loginIdentifier.trim() }
                     }
                     OtpVerifyView(
                         title = if (pendingOrigin == AuthStep.CREATE_ACCOUNT) "Verify Your Account" else "Enter Verification Code",
@@ -333,7 +340,7 @@ fun AuthFlowScreen(
                                     resendSeconds = 45
                                 }
                             } else {
-                                onRequestOtp(loginIdentifier.trim(), "", "") {
+                                onRequestOtp(targetIdentifier, "", "") {
                                     resendSeconds = 45
                                 }
                             }

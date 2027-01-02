@@ -30,7 +30,9 @@ data class CallEntryPresentation(
     val subtitle: String?,
     val chatListPreview: String,
     val isErrorStyle: Boolean,
-    val timestampMillis: Long
+    val timestampMillis: Long,
+    val isGroupCall: Boolean = false,
+    val canJoinGroupCall: Boolean = false
 )
 
 sealed class ChatTimelineItem {
@@ -106,6 +108,64 @@ object CallHistoryHelper {
 
         val callerLower = call.callerId.trim().lowercase()
         val receiverLower = call.receiverId.trim().lowercase()
+        val timestampMillis = parseTimestampMillis(call.createdAt)
+        val effectiveStatus = resolveEffectiveStatus(call.status, timestampMillis, nowMillis)
+        val isVideo = call.isVideo
+
+        if (call.isGroupCall) {
+            val isStarter = normalizedSelf.contains(callerLower)
+            val direction = if (isStarter) CallDirection.OUTGOING else CallDirection.INCOMING
+            val rawStatus = call.status.trim().lowercase()
+            val canJoin = rawStatus == "accepted" || rawStatus == "active" || rawStatus == "connected" ||
+                (rawStatus == "ringing" && effectiveStatus == EffectiveCallStatus.RINGING)
+            val title: String
+            val subtitle: String?
+            val isErrorStyle: Boolean
+            when {
+                effectiveStatus == EffectiveCallStatus.RINGING -> {
+                    title = if (isVideo) "Group video call" else "Group voice call"
+                    subtitle = if (isStarter) "Ringing…" else "Tap to join"
+                    isErrorStyle = false
+                }
+                canJoin -> {
+                    title = if (isVideo) "Group video call" else "Group voice call"
+                    subtitle = "Ongoing · Tap to join"
+                    isErrorStyle = false
+                }
+                effectiveStatus == EffectiveCallStatus.MISSED -> {
+                    if (isStarter) {
+                        title = if (isVideo) "Group video call" else "Group voice call"
+                        subtitle = "No answer"
+                        isErrorStyle = false
+                    } else {
+                        title = if (isVideo) "Missed group video call" else "Missed group voice call"
+                        subtitle = null
+                        isErrorStyle = true
+                    }
+                }
+                else -> {
+                    title = if (isVideo) "Group video call" else "Group voice call"
+                    subtitle = "Ended"
+                    isErrorStyle = false
+                }
+            }
+            val chatListPreview = if (subtitle != null) "$title · $subtitle" else title
+            return CallEntryPresentation(
+                callId = call.id,
+                peerUserId = call.callerId,
+                direction = direction,
+                isVideo = isVideo,
+                effectiveStatus = effectiveStatus,
+                title = title,
+                subtitle = subtitle,
+                chatListPreview = chatListPreview,
+                isErrorStyle = isErrorStyle,
+                timestampMillis = timestampMillis,
+                isGroupCall = true,
+                canJoinGroupCall = canJoin
+            )
+        }
+
         val direction = when {
             normalizedSelf.contains(callerLower) -> CallDirection.OUTGOING
             normalizedSelf.contains(receiverLower) -> CallDirection.INCOMING
@@ -113,9 +173,6 @@ object CallHistoryHelper {
         }
 
         val peerUserId = if (direction == CallDirection.OUTGOING) call.receiverId else call.callerId
-        val timestampMillis = parseTimestampMillis(call.createdAt)
-        val effectiveStatus = resolveEffectiveStatus(call.status, timestampMillis, nowMillis)
-        val isVideo = call.isVideo
 
         val title: String
         val subtitle: String?
@@ -190,11 +247,41 @@ object CallHistoryHelper {
         if (normalizedSelf.isEmpty() || normalizedPeer.isEmpty()) return emptyList()
 
         return calls.filter { call ->
+            if (call.isGroupCall) return@filter false
             val caller = call.callerId.trim().lowercase()
             val receiver = call.receiverId.trim().lowercase()
             (normalizedSelf.contains(caller) && normalizedPeer.contains(receiver)) ||
                 (normalizedPeer.contains(caller) && normalizedSelf.contains(receiver))
         }
+    }
+
+    fun callsForRoom(
+        calls: List<CallRowDto>,
+        roomId: String?
+    ): List<CallRowDto> {
+        val cleanRoom = roomId?.trim()?.lowercase().orEmpty()
+        if (cleanRoom.isBlank()) return emptyList()
+        return calls.filter { call ->
+            call.isGroupCall && call.roomId?.trim()?.lowercase() == cleanRoom
+        }
+    }
+
+    fun activeGroupCallForRoom(
+        calls: List<CallRowDto>,
+        roomId: String?,
+        nowMillis: Long = System.currentTimeMillis()
+    ): CallRowDto? {
+        return callsForRoom(calls, roomId)
+            .filter { call ->
+                val rawStatus = call.status.trim().lowercase()
+                val createdMs = parseTimestampMillis(call.createdAt)
+                when (rawStatus) {
+                    "accepted", "active", "connected" -> true
+                    "ringing" -> createdMs == 0L || (nowMillis - createdMs) <= RINGING_TIMEOUT_MILLIS
+                    else -> false
+                }
+            }
+            .maxWithOrNull(compareBy<CallRowDto> { parseTimestampMillis(it.createdAt) }.thenBy { it.id })
     }
 
     fun latestCallForPeer(
@@ -215,13 +302,19 @@ object CallHistoryHelper {
         peerIds: Set<String>,
         isGroup: Boolean,
         isSelfChat: Boolean,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        roomId: String? = null
     ): List<ChatTimelineItem> {
         val messageItems = messages.map { ChatTimelineItem.Message(it) }
-        if (isGroup || isSelfChat) {
+        if (isSelfChat) {
             return messageItems.sortedWith(compareBy<ChatTimelineItem> { it.timestampMillis }.thenBy { it.key })
         }
-        val callItems = callsForPeer(calls, selfIds, peerIds)
+        val matchingCalls = if (isGroup) {
+            callsForRoom(calls, roomId)
+        } else {
+            callsForPeer(calls, selfIds, peerIds)
+        }
+        val callItems = matchingCalls
             .mapNotNull { call ->
                 presentCall(call, selfIds, nowMillis)?.let { presentation ->
                     ChatTimelineItem.Call(call = call, presentation = presentation)
@@ -269,10 +362,13 @@ object CallHistoryCache {
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
                     val callerId = obj.optString("caller_id").takeIf { it.isNotBlank() } ?: continue
-                    val receiverId = obj.optString("receiver_id").takeIf { it.isNotBlank() } ?: continue
+                    val receiverId = obj.optString("receiver_id")
+                        .takeIf { it.isNotBlank() && it != "null" }
+                        .orEmpty()
                     val type = obj.optString("type").ifBlank { "voice" }
                     val status = obj.optString("status").ifBlank { "ended" }
                     val roomId = obj.optString("room_id").takeIf { it.isNotBlank() && it != "null" }
+                    if (receiverId.isBlank() && roomId.isNullOrBlank()) continue
                     val createdAt = obj.optString("created_at").takeIf { it.isNotBlank() && it != "null" }
                     add(
                         CallRowDto(

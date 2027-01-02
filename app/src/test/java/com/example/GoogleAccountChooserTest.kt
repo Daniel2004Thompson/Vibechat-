@@ -59,7 +59,7 @@ class GoogleAccountChooserTest {
             VibeChatTheme(darkTheme = false) {
                 AuthFlowScreen(
                     isLoading = false,
-                    onSignInPassword = { _, _ -> },
+                    onSignInPassword = { _, _, _ -> },
                     onSignUpEmail = { _, _, _, _, _, _, _ -> },
                     onRequestOtp = { _, _, _, _ -> },
                     onVerifyOtp = { _, _, _, _, _ -> },
@@ -143,7 +143,7 @@ class GoogleAccountChooserTest {
                     isLoading = false,
                     googleAuthError = currentError,
                     onSetGoogleAuthError = { currentError = it },
-                    onSignInPassword = { _, _ -> },
+                    onSignInPassword = { _, _, _ -> },
                     onSignUpEmail = { _, _, _, _, _, _, _ -> },
                     onRequestOtp = { _, _, _, _ -> },
                     onVerifyOtp = { _, _, _, _, _ -> },

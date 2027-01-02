@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import com.example.util.FileUtils
@@ -221,7 +222,15 @@ fun ChatDetailScreen(
     onDismissSmartReplies: () -> Unit = {},
     onDismissSpellCheck: () -> Unit = {},
     onStartVoiceCall: () -> Unit = {},
-    onStartVideoCall: () -> Unit = {}
+    onStartVideoCall: () -> Unit = {},
+    activeGroupCall: CallRowDto? = null,
+    onJoinGroupCall: (CallRowDto) -> Unit = {},
+    isAnnouncementRoom: Boolean = false,
+    canPostInRoom: Boolean = true,
+    isChannelRoom: Boolean = false,
+    isChannelAdmin: Boolean = false,
+    canCallInRoom: Boolean = true,
+    onUnfollowChannel: (() -> Unit)? = null
 ) {
     BackHandler(onBack = onBack)
 
@@ -446,15 +455,16 @@ fun ChatDetailScreen(
             }
         }
     }
-    val timelineItems = remember(messages, calls, selfCallIds, peerCallIds, conversation?.isGroup, isSelfChat, nowMillis) {
+    val timelineItems = remember(messages, calls, selfCallIds, peerCallIds, conversation?.id, conversation?.isGroup, isSelfChat, isChannelRoom, nowMillis) {
         CallHistoryHelper.buildChatTimeline(
             messages = messages,
-            calls = calls,
+            calls = if (isChannelRoom) emptyList() else calls,
             selfIds = selfCallIds,
             peerIds = peerCallIds,
             isGroup = conversation?.isGroup == true,
             isSelfChat = isSelfChat,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            roomId = conversation?.id
         )
     }
 
@@ -549,12 +559,14 @@ fun ChatDetailScreen(
                         .weight(1f)
                         .clip(RoundedCornerShape(12.dp))
                         .testTag("chat_info_button")
-                        .clickable(onClick = onOpenInfo)
+                        .clickable(enabled = !isChannelRoom, onClick = onOpenInfo)
                         .padding(vertical = 4.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val displayName = if (isSelfChat) {
                         conversation?.name ?: "You (Message yourself)"
+                    } else if (isChannelRoom) {
+                        conversation?.name ?: "Channel"
                     } else if (conversation?.isGroup == true) {
                         conversation.name
                     } else {
@@ -562,6 +574,8 @@ fun ChatDetailScreen(
                     }
                     val displayAvatarColor = if (isSelfChat) {
                         conversation?.avatarColor ?: "#0066E6"
+                    } else if (isChannelRoom) {
+                        "#0EA5E9"
                     } else if (conversation?.isGroup == true) {
                         conversation.avatarColor
                     } else {
@@ -570,8 +584,8 @@ fun ChatDetailScreen(
                     }
                     val displayAvatarUri = if (isSelfChat) {
                         conversation?.avatarUri
-                    } else if (conversation?.isGroup == true) {
-                        conversation.avatarUri
+                    } else if (conversation?.isGroup == true || isChannelRoom) {
+                        conversation?.avatarUri
                     } else {
                         otherContact?.avatarUri ?: conversation?.avatarUri
                     }
@@ -581,9 +595,9 @@ fun ChatDetailScreen(
                         avatarColorHex = displayAvatarColor,
                         avatarUri = displayAvatarUri,
                         size = 40.dp,
-                        isOnline = if (isSelfChat) true else isPeerOnline,
-                        showOnlineIndicator = conversation?.isGroup == false && !isSelfChat,
-                        isGroup = conversation?.isGroup == true
+                        isOnline = if (isSelfChat) true else (isPeerOnline && !isChannelRoom),
+                        showOnlineIndicator = conversation?.isGroup == false && !isSelfChat && !isChannelRoom,
+                        isGroup = conversation?.isGroup == true && !isChannelRoom
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
@@ -608,6 +622,8 @@ fun ChatDetailScreen(
                         }
                         val subtitle = if (isSelfChat) {
                             "Message yourself • Notes, links & reminders"
+                        } else if (isChannelRoom) {
+                            if (isChannelAdmin) "Channel • Admin" else "Channel • Read-only"
                         } else if (conversation?.isGroup == true) {
                             "${conversation.participantIds().size} members • Tap for group info"
                         } else if (isContactBlocked) {
@@ -635,7 +651,7 @@ fun ChatDetailScreen(
                     }
                 }
 
-                if (!isSelfChat) {
+                if (!isSelfChat && canPostInRoom && canCallInRoom && !isChannelRoom) {
                     IconButton(
                         onClick = {
                             if (isContactBlocked) {
@@ -709,16 +725,30 @@ fun ChatDetailScreen(
                         expanded = showOverflowMenu,
                         onDismissRequest = { showOverflowMenu = false }
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("View contact") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(20.dp))
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onOpenInfo()
-                            }
-                        )
+                        if (!isChannelRoom) {
+                            DropdownMenuItem(
+                                text = { Text(if (conversation?.isGroup == true) "Group info" else "View contact") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(20.dp))
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenInfo()
+                                }
+                            )
+                        } else if (!isChannelAdmin && onUnfollowChannel != null) {
+                            DropdownMenuItem(
+                                text = { Text("Unfollow channel") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(20.dp))
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onUnfollowChannel()
+                                },
+                                modifier = Modifier.testTag("menu_unfollow_channel")
+                            )
+                        }
 
                         DropdownMenuItem(
                             text = { Text("Clear chat") },
@@ -736,7 +766,7 @@ fun ChatDetailScreen(
                             modifier = Modifier.testTag("menu_clear_chat")
                         )
 
-                        if (conversation?.isGroup != true && !isSelfChat) {
+                        if (conversation?.isGroup != true && !isSelfChat && !isChannelRoom) {
                             HorizontalDivider()
                             if (isContactBlocked) {
                                 DropdownMenuItem(
@@ -786,6 +816,57 @@ fun ChatDetailScreen(
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), thickness = 1.dp)
+
+        if (conversation?.isGroup == true && activeGroupCall != null && canPostInRoom && canCallInRoom && !isChannelRoom) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                tonalElevation = 2.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("active_group_call_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (activeGroupCall.isVideo) Icons.Default.Videocam else Icons.Default.Call,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = if (activeGroupCall.isVideo) "Group video call ongoing" else "Group voice call ongoing",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Tap Join to enter the call",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { onJoinGroupCall(activeGroupCall) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("join_active_group_call_button")
+                    ) {
+                        Text("Join")
+                    }
+                }
+            }
+        }
 
         // Messages List with subtle VibeChat mint/sky wave backdrop
         Box(
@@ -909,7 +990,8 @@ fun ChatDetailScreen(
                             (currentCanonicalId.isNotBlank() && msg.senderId.equals(currentCanonicalId, ignoreCase = true))
                         MessageBubbleItem(
                             message = msg,
-                            isGroup = conversation?.isGroup == true,
+                            isGroup = conversation?.isGroup == true || isChannelRoom,
+                            senderNameOverride = if (isChannelRoom) (conversation?.name ?: "Channel") else null,
                             isOutgoing = isOutgoing,
                             isEdited = editedMessageIds.contains(msg.id),
                             voiceRecorderHelper = voiceRecorderHelper,
@@ -923,6 +1005,13 @@ fun ChatDetailScreen(
                             presentation = item.presentation,
                             isDark = isDark,
                             onClick = {
+                                if (item.presentation.isGroupCall && item.presentation.canJoinGroupCall) {
+                                    val matchingCall = calls.firstOrNull { it.id == item.presentation.callId }
+                                    if (matchingCall != null) {
+                                        onJoinGroupCall(matchingCall)
+                                        return@CallHistoryBubbleItem
+                                    }
+                                }
                                 if (item.presentation.isVideo) onStartVideoCall() else onStartVoiceCall()
                             }
                         )
@@ -1383,6 +1472,42 @@ fun ChatDetailScreen(
                                 text = "You blocked this contact. Tap to unblock.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else if (!canPostInRoom || (isAnnouncementRoom && !canPostInRoom)) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .testTag("announcement_readonly_footer"),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.95f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isChannelRoom) {
+                                    "Only the channel admin can post in this channel."
+                                } else {
+                                    "Only admins can post or start calls in Announcements."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -2179,6 +2304,7 @@ private fun MessageBubbleItem(
     isGroup: Boolean,
     isOutgoing: Boolean,
     isEdited: Boolean = false,
+    senderNameOverride: String? = null,
     voiceRecorderHelper: VoiceRecorderHelper,
     translateState: TranslateState = TranslateState.Idle,
     onLongPress: () -> Unit,
@@ -2273,7 +2399,7 @@ private fun MessageBubbleItem(
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     if (isGroup && !isOutgoing) {
                         Text(
-                            text = message.senderName,
+                            text = senderNameOverride ?: message.senderName,
                             style = MaterialTheme.typography.labelMedium,
                             color = parseHexColor(message.senderAvatarColor),
                             fontWeight = FontWeight.Bold
